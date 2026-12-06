@@ -176,3 +176,19 @@ was 14.95 tokens/s on the first request and 27.26–28.76 tokens/s on requests
 3.36 GB; swap rose 1.09 GB across the entire 107 s run and paging did not
 remain above the 64 MB/s threshold. Raw evidence:
 `../benchmarks/qwen35-4b-20261206-151931.{log,json}`.
+
+The resident server also completed progressive 256, 512 and 1024-token
+requests on a 63-token distributed-systems prompt. Each response reached its
+requested length; the shorter responses are exact prefixes of the longer
+ones. Generation rates were 11.85, 11.99 and 11.80 tokens/s. After the
+initial request, prefill was 26.98–27.70 tokens/s and time to first token was
+2.30–2.35 s. Across the 203.8 s run, steady sampled ANE utilization was
+99.84%, GPU activity 15.55%, CPU 11%, headroom 3.52 GB and swap-out rate
+0 MB/s. Peak paging during loading was 577.65 MB/s, then settled. The server
+exited cleanly. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-152309.{log,json}`.
+
+The monitor additionally samples process-launch latency using a trivial local
+command and stops after three samples over one second, or after three missing
+memory-headroom readings. This is a limited system-stall proxy; it cannot by
+itself establish desktop or OpenClaw responsiveness.

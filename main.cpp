@@ -168,6 +168,9 @@ struct ServeRequest {
     int sampler_vocab = 0;
     int prompt_token_count = 0;
     double prompt_tps = 0.0;
+    double prefill_ms = 0.0;
+    double ttft_ms = 0.0;
+    Timer request_timer;
     Timer generation_timer;
     bool generation_timer_started = false;
 };
@@ -182,6 +185,9 @@ static void finish_request(Tokenizer& tokenizer, ServeRequest& req, const char* 
         out["text"] = tokenizer.decode(req.generated_tokens);
         out["prompt_tokens"] = req.prompt_token_count;
         out["prompt_tps"] = req.prompt_tps;
+        out["prefill_ms"] = req.prefill_ms;
+        out["ttft_ms"] = req.ttft_ms;
+        out["total_ms"] = req.request_timer.elapsed_ms();
         out["generation_tokens"] = (int)req.generated_tokens.size();
         out["generation_tps"] = req.generated_tokens.empty()
             ? 0.0
@@ -286,9 +292,10 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                         available_sessions.push_back(std::move(req->session));
                         continue;
                     }
+                    req->prefill_ms = prefill_timer.elapsed_ms();
                     req->prompt_tps = req->prompt_tokens.empty()
                         ? 0.0
-                        : req->prompt_tokens.size() / (prefill_timer.elapsed_ms() / 1000.0);
+                        : req->prompt_tokens.size() / (req->prefill_ms / 1000.0);
                 }
 
                 int limit = (req->max_tokens > 0) ? req->max_tokens : INT_MAX;
@@ -304,6 +311,9 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                     if (is_stop_token(next_token, tokenizer)) {
                         done = true;
                     } else {
+                        if (req->generated_tokens.empty()) {
+                            req->ttft_ms = req->request_timer.elapsed_ms();
+                        }
                         req->generated_tokens.push_back(next_token);
                         if ((int)req->generated_tokens.size() < limit) {
                             decode_tokens.push_back(next_token);
