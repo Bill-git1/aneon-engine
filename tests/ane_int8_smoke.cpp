@@ -1,6 +1,8 @@
 #include "core/ane_runtime.h"
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 int main() {
@@ -19,6 +21,12 @@ int main() {
         return 2;
     }
     const bool ok = ane_lm::ane_matvec(kernel, output.data(), input.data(), dim, dim);
+    if (const char* seconds = std::getenv("ANE_SMOKE_STRESS_SECONDS")) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(std::atoi(seconds));
+        while (std::chrono::steady_clock::now() < until) {
+            if (!ane_lm::ane_matvec(kernel, output.data(), input.data(), dim, dim)) return 11;
+        }
+    }
     ane_lm::ane_free(kernel);
     if (!ok) {
         std::fprintf(stderr, "ANE evaluation failed\n");
