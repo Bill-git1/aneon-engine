@@ -111,3 +111,26 @@ and swap stay within bounds.
 - Record the user's desktop-responsiveness observation during generation.
 - Keep OpenClaw unchanged until a persistent OpenAI-compatible server is
   independently ready and tested.
+
+## Phase 2: sustained testing setup
+
+The first 4B trace shows reclaimable headroom falling from 9.4 GB to 3.2 GB
+while the model loaded; swap growth accelerated around the end of ANE kernel
+loading and first inference.
+The process RSS peaked at 2.9 GB, so RSS alone misses the ANE service and
+system-wide pressure. The source already maps the BF16 safetensors shards and
+keeps the tied embedding/head file backed. DeltaNet's CPU projection and
+convolution weights remain resident as FP32; the ANE bundles store quantized
+weights, but their resident representation still needs direct measurement.
+`serve` already keeps a model and session pool
+resident, but its default of four sessions is inappropriate for the 16 GB M4.
+
+The benchmark monitor now records reclaimable memory headroom, compressor
+occupancy and compression rate, page-out and swap-in/out rates, swap usage,
+process RSS/CPU, root-volume space, ANE/GPU power and activity, and thermal
+status. It allows 75 seconds for initialization while still stopping after two
+critical (<1 GB) headroom samples. During inference, it stops after three
+consecutive samples below 3 GB headroom or above 64 MB/s of paging, or when
+root-volume free space falls below 3 GB. Swap growth is recorded, not used as
+a fixed termination trigger. These thresholds are conservative starting
+points for measured adjustment, not a claim that sustained inference is safe.
