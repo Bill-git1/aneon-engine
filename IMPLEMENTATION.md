@@ -46,10 +46,10 @@ been changed.
   checkpoint's file-backed BF16 mapping instead of allocating a 2.5 GB F32
   copy; embedding rows are converted on use. A BF16 CPU output-head fallback
   remains available if ANE output-head evaluation fails.
-- Current upstream Qwen3.5 code has a 2,048-token rolling KV cache and a
-  4,096-position RoPE table. The initial prompt and generation are kept well
-  below 2,048 tokens. Longer context is a separate milestone.
-- The first run uses one generation session and `ANE_PREFILL_BATCH=1`.
+- The initial upstream Qwen3.5 code had a 2,048-token rolling KV cache and a
+  4,096-position RoPE table. Phase 2 makes full-attention KV capacity
+  configurable through 8,192 tokens and bounds checks long requests.
+- The first run used `ANE_PREFILL_BATCH=1`; the current 4B runner defaults to 4.
 
 ## Measured probe and telemetry
 
@@ -75,13 +75,10 @@ The tiny probe's percentage counter reported zero even while ANE power rose;
 the full 4B generation reached 91.35% on the same counter. The compiled
 executable has no Metal linkage, and GPU activity did not saturate during the
 ANE peak. `powermetrics` requires an administrator password on this machine;
-rootless `aneperf` supplied the ANE/GPU samples instead. The benchmark script
-logs ANE/GPU telemetry, process CPU and RSS, memory pressure, swap and thermal
-status, and terminates inference if
-free memory falls below 10%, swap rises more than 3 GB by default, or macOS reports a
-thermal warning. The warm run showed macOS memory pressure level 0 and no
-thermal warning at its ANE peak. Desktop responsiveness awaits the user's
-observation.
+rootless `aneperf` supplied the ANE/GPU samples instead. The initial benchmark
+script used a fixed swap cutoff; Phase 2 replaced it with a pressure, paging,
+disk, thermal and process-stall monitor. The initial warm run showed no
+thermal warning at its ANE peak.
 
 ## Qwen inference and benchmarks
 
@@ -99,16 +96,11 @@ benchmark with:
 python3 scripts/benchmark_qwen35_4b.py --tokens 48
 ```
 
-`scripts/run_qwen35_4b.sh` sets INT8, daemon ANE evaluation, a single prefill
-lane and external caches. Benchmark logs and JSON telemetry go in
-`../benchmarks/`. A short cold run will precede a warm sustained run if memory
-and swap stay within bounds.
+`scripts/run_qwen35_4b.sh` sets INT8, daemon ANE evaluation, four-lane prefill
+and external caches. Benchmark logs and JSON telemetry go in `../benchmarks/`.
 
-## Remaining initial checks
+## OpenClaw integration
 
-- Establish a longer sustained run and a clean process exit without exhausting
-  internal swap space. The first complete answer required substantial swap.
-- Record the user's desktop-responsiveness observation during generation.
 - Keep OpenClaw unchanged until a persistent OpenAI-compatible server is
   independently ready and tested.
 
@@ -128,8 +120,9 @@ resident, but its default of four sessions is inappropriate for the 16 GB M4.
 The benchmark monitor now records reclaimable memory headroom, compressor
 occupancy and compression rate, page-out and swap-in/out rates, swap usage,
 process RSS/CPU, root-volume space, ANE/GPU power and activity, and thermal
-status. It allows 75 seconds for initialization while still stopping after two
-critical (<1 GB) headroom samples. During inference, it stops after three
+status. It allows 75 seconds for initialization and 12 seconds after readiness
+for paging to settle, while still stopping after two critical (<1 GB) headroom
+samples. During inference, it stops after three
 consecutive samples below 3 GB headroom or above 64 MB/s of paging, or when
 root-volume free space falls below 3 GB. Swap growth is recorded, not used as
 a fixed termination trigger. These thresholds are conservative starting
@@ -226,8 +219,8 @@ bounds checks instead of silently rolling past the chosen full-attention
 context. A two-request, 128-token server regression run returned the exact
 prior greedy output both times and exited cleanly; minimum headroom was
 3.52 GB and steady swap-out rate 0 MB/s. This verifies the new pointer and
-session lifetimes at the default context; long-context behavior remains to
-be measured. Raw evidence:
+session lifetimes at the default context; the long-context sweep follows below.
+Raw evidence:
 `../benchmarks/qwen35-4b-20261206-154654.{log,json}`.
 
 A later 2040-token repeat diagnostic was stopped during the load-to-inference
@@ -242,7 +235,7 @@ trace: `../benchmarks/qwen35-4b-20261206-160238.{log,json}`.
 weights. `scripts/make_context_prompts.py` uses it to build deterministic
 key-value retrieval prompts and an expected-answer manifest on the external
 SSD. The prepared sequence has 117, 496, 1014, 2040, 4082 and 8117 chat
-tokens; the 8117-token prompt leaves space for a 32-token response under the
+tokens; the 8117-token prompt leaves space for a 48-token response under the
 8192-token KV setting. Input files and expected answers are in
 `../benchmarks/context-prompts-20261206-154625/`.
 
@@ -280,3 +273,31 @@ shutdown, macOS reported 74% reclaimable memory free. Raw evidence:
 `../benchmarks/qwen35-4b-20261206-160411-quality.json`,
 `../benchmarks/qwen35-4b-20261206-160749.{log,json}`, and
 `../benchmarks/qwen35-4b-20261206-160749-quality.json`.
+
+## Remaining optimization findings
+
+- The loader maps both original shards and compiles/loads ANE kernels one
+  layer at a time; it does not expand every BF16 tensor to FP32. It now drops
+  the original shard mappings after compilation and retains only the CPU
+  embedding/head range. Small DeltaNet CPU weights remain FP32.
+- ANE kernel weight payloads and marker files persist on the external SSD.
+  `../cache/tmp/` occupies about 8.5 GB. Warm startup still takes roughly
+  39–42 seconds because the runtime reconstructs quantized descriptors and
+  reloads 96 cached ANE kernels and four output-head chunks. A direct load
+  path from persistent quantized bundles is still needed to reduce startup.
+- IOSurface inputs/outputs are created once per loaded kernel and reused on
+  every evaluation; `vmmap` measured about 77 MB resident in IOSurface regions.
+  The remaining prefill path still dispatches first projections per token and
+  performs full-attention CPU work for each token. Prefix/KV reuse across
+  requests has not been added; sessions reset between requests.
+- This fork has INT8 quantization only. Apple's
+  [MIL operation reference](https://apple.github.io/coremltools/source/coremltools.converters.mil.mil.ops.defs.html)
+  lists both INT4 and INT8 for `constexpr_blockwise_shift_scale`, but states
+  decompression may occur at load time or runtime. The current `vmmap` evidence
+  does not prove the private ANE runtime keeps weight values compressed during
+  execution. An INT4 tiny-kernel compile/eval and memory comparison should
+  precede any 4B conversion; no INT4 or Metal fallback was enabled here.
+- For the next quality investigation, compare the 2040-token audit prompt
+  against a reference Qwen3.5-4B implementation, then isolate INT8 error from
+  the Qwen3.5 attention code. Do not describe 2K–8K retrieval as validated
+  until that mismatch is resolved.
