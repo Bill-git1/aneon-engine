@@ -132,6 +132,10 @@ void conv1d_update(float* y, float* conv_state, int* state_pos, const float* x,
 
 void ssm_step(float* y, float* state, const float* q, const float* k,
               const float* v, float decay, float beta, int key_dim, int value_dim) {
+    // Qwen3.5's gated delta rule reads the key from the decayed state.
+    // Reading before decay makes the correction term use stale memory.
+    cblas_sscal(key_dim * value_dim, decay, state, 1);
+
     float* Sk = (float*)alloca(value_dim * sizeof(float));
     cblas_sgemv(CblasRowMajor, CblasTrans, key_dim, value_dim, 1.0f,
                 state, value_dim, k, 1, 0.0f, Sk, 1);
@@ -139,7 +143,6 @@ void ssm_step(float* y, float* state, const float* q, const float* k,
     float* delta = (float*)alloca(value_dim * sizeof(float));
     vDSP_vsub(Sk, 1, v, 1, delta, 1, (vDSP_Length)value_dim);
 
-    cblas_sscal(key_dim * value_dim, decay, state, 1);
     cblas_sger(CblasRowMajor, key_dim, value_dim, beta,
                k, 1, delta, 1, state, value_dim);
 
