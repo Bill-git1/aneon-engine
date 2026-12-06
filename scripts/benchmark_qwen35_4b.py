@@ -92,7 +92,7 @@ def run(prompt, tokens, max_swap_mb):
         if stop_reason:
             proc.terminate()
             break
-        time.sleep(3)
+        time.sleep(0.5)
     try:
         returncode = proc.wait(timeout=15)
     except subprocess.TimeoutExpired:
@@ -112,6 +112,7 @@ def run(prompt, tokens, max_swap_mb):
         "command": cmd, "returncode": returncode, "stop_reason": stop_reason,
         "max_swap_mb": max_swap_mb,
         "valid_generation": valid_generation,
+        "generation_completed_before_stop": bool(valid_generation and stop_reason),
         "baseline_telemetry": baseline_telemetry,
         "startup_ms_to_prompt": round(load_ms, 1) if load_ms is not None else None,
         "total_s": round(total_s, 2),

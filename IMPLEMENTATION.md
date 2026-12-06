@@ -40,8 +40,8 @@ been changed.
 
 - Original checkpoint: `Qwen/Qwen3.5-4B`, two BF16 safetensors shards totaling
   about 9.3 GB, plus tokenizer/config files, under `../models/Qwen3.5-4B/`.
-- The transfer is in progress. Inference has not yet been run against the full
-  checkpoint.
+- Both original shards are complete and match the model index: 5,329,398,688
+  and 3,990,429,408 bytes, with 738 tensors.
 - Qwen3.5-4B ties embeddings and output head. The runtime now keeps the
   checkpoint's file-backed BF16 mapping instead of allocating a 2.5 GB F32
   copy; embedding rows are converted on use. A BF16 CPU output-head fallback
@@ -62,25 +62,38 @@ been changed.
 | ANE power, idle | 0 W (rootless `aneperf` sample) |
 | ANE power, eight-second probe | 0.6685 W |
 | GPU power, same probe | 0.5175 W |
+| Cold 4B ANE model initialization | 44.624 s; 96 kernels compiled plus four output-head chunks |
+| Warm 4B ANE model initialization | 40.441 s; 96 layer kernels loaded from cache |
+| Warm 4B Qwen response | `The capital of France is Paris.` |
+| Warm prompt processing | 24 tokens; 6.140 tokens/s |
+| Warm generation | 7 tokens; 11.991 tokens/s |
+| Warm ANE peak | 91.35% compute utilization; 1.278 W |
+| Warm GPU at ANE peak | 42.06% active; 1.156 W (baseline 35.09%; 0.950 W) |
+| Warm memory and swap | 20% minimum free; 4,285.6 MB additional swap before safety stop |
 
-`aneperf`'s M4/macOS 27 compute-utilization percentage channel reported zero
-even while ANE power rose. ANE power and successful private-framework kernel
-execution are the available proof of ANE activity; a trustworthy percentage
-has not yet been obtained. `powermetrics` requires an administrator password
-on this machine. The benchmark script logs ANE/GPU telemetry, process CPU and
-RSS, memory pressure, swap and thermal status, and terminates inference if
+The tiny probe's percentage counter reported zero even while ANE power rose;
+the full 4B generation reached 91.35% on the same counter. The compiled
+executable has no Metal linkage, and GPU activity did not saturate during the
+ANE peak. `powermetrics` requires an administrator password on this machine;
+rootless `aneperf` supplied the ANE/GPU samples instead. The benchmark script
+logs ANE/GPU telemetry, process CPU and RSS, memory pressure, swap and thermal
+status, and terminates inference if
 free memory falls below 10%, swap rises more than 3 GB by default, or macOS reports a
-thermal warning.
+thermal warning. The warm run showed macOS memory pressure level 0 and no
+thermal warning at its ANE peak. Desktop responsiveness awaits the user's
+observation.
 
 ## Qwen inference and benchmarks
 
-The original checkpoint download completed on 2026-12-06. The cold run loaded
-all 96 layer kernels and four ANE output-head chunks in 44.6 seconds, but the
-initial 512 MB swap cutoff stopped generation after the text `The capital of`.
-It measured 99.6% peak ANE compute utilization, 1.326 W ANE peak power, and
-GPU activity below the pre-run baseline. The cold-run telemetry is in
-`../benchmarks/qwen35-4b-20261206-100958.json`. The user relaxed the swap
-limit; the next run uses a 3 GB increase cutoff. Run the bounded benchmark with:
+The cold run loaded all 96 layer kernels and four ANE output-head chunks, but
+the initial 512 MB swap cutoff stopped generation after `The capital of`. It
+measured 99.6% peak ANE compute utilization and 1.326 W peak ANE power. The
+warm run generated the complete Paris answer, then the 3 GB swap cutoff
+terminated the process during teardown; its sample interval observed a 4.3 GB
+increase before termination. Neither run exited cleanly. Raw logs and JSON:
+`../benchmarks/qwen35-4b-20261206-100958.{log,json}` and
+`../benchmarks/qwen35-4b-20261206-101441.{log,json}`. Run the bounded
+benchmark with:
 
 ```sh
 python3 scripts/benchmark_qwen35_4b.py --tokens 48
@@ -93,9 +106,8 @@ and swap stay within bounds.
 
 ## Remaining initial checks
 
-- Generate a correct Qwen response and measure cold/warm startup, prompt
-  processing and generation speed.
-- Record ANE/GPU/CPU, memory, swap, thermal and desktop-responsiveness
-  observations during sustained generation.
+- Establish a longer sustained run and a clean process exit without exhausting
+  internal swap space. The first complete answer required substantial swap.
+- Record the user's desktop-responsiveness observation during generation.
 - Keep OpenClaw unchanged until a persistent OpenAI-compatible server is
   independently ready and tested.
