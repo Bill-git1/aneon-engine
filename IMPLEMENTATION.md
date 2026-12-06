@@ -301,3 +301,28 @@ shutdown, macOS reported 74% reclaimable memory free. Raw evidence:
   against a reference Qwen3.5-4B implementation, then isolate INT8 error from
   the Qwen3.5 attention code. Do not describe 2K–8K retrieval as validated
   until that mismatch is resolved.
+
+## Phase 3 checkpoint (paused 2026-12-06 17:04 UTC)
+
+- The Phase 2 commit `6435fec` is protected by annotated tag
+  `phase2-ane-baseline` before experimental changes.
+- `scripts/compare_qwen35_tokens.py` compares the native chat token IDs with
+  the official Hugging Face tokenizer. All six saved audit prompts (117, 496,
+  1014, 2040, 4082 and 8117 tokens) matched exactly; raw result:
+  `../benchmarks/phase3-tokenizer-comparison.json`. The token-ID CLI and
+  comparison script are committed as `9826add`.
+- A Python 3.13 CPU-only reference environment lives under `../reference/venv`;
+  its managed interpreter and uv cache are also on the external SSD.
+  `scripts/reference_qwen35_cpu.py` maps only the original checkpoint's text
+  weights into the official Transformers model, omitting the vision tower.
+  Model mapping and initial forward pass succeeded. The official PyTorch CPU
+  fallback was too slow to finish even a short prompt within the exploratory
+  run; both attempts were interrupted cleanly when the user paused work. No
+  reference output or numerical comparison is claimed yet.
+- A shallow `ggml-org/llama.cpp` checkout is at `../reference/llama.cpp`, commit
+  `d270642`. `build-cpu` is configured with `GGML_METAL=OFF`, Apple Accelerate
+  BLAS and no server. Build and GGUF conversion have not started. The current
+  source has Qwen3.5 support. Resume by building its `llama-completion` target,
+  converting the same checkpoint to F16 GGUF on the external SSD, and comparing
+  deterministic outputs at the 1024/2048 boundary. Keep production inference
+  ANE-only and retain the memory/desktop monitor.
