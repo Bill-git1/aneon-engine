@@ -8,7 +8,7 @@ model_dir="$project_dir/models/Qwen3.5-4B"
 mkdir -p "$project_dir/cache/ane" "$project_dir/cache/tmp" "$project_dir/cache/huggingface"
 export ANE_INT8=1
 export ANE_USE_DIRECT_EVAL=0
-export ANE_PREFILL_BATCH=1
+export ANE_PREFILL_BATCH="${ANE_PREFILL_BATCH:-4}"
 export ANE_CACHE_DIR="$project_dir/cache/ane"
 export TMPDIR="$project_dir/cache/tmp"
 export HF_HOME="$project_dir/cache/huggingface"

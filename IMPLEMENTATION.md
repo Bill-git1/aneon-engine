@@ -153,3 +153,13 @@ samples. Different starting swap and system cache states mean these runs are
 not a controlled memory-savings measurement; the release itself and the
 completed run are verified. Raw evidence:
 `../benchmarks/qwen35-4b-20261206-151430.{log,json}`.
+
+The existing Qwen3.5 batched prefill path was enabled at four tokens per ANE
+dispatch in the 4B runner. On the same 51-token prompt and 128-token greedy
+generation, prefill rose from 8.462 to 14.684 tokens/s (1.74×); the generated
+text was byte-for-byte identical. Generation stayed at 11.852 tokens/s, the
+process exited cleanly, and minimum reclaimable headroom was 3.20 GB.
+The two runs started with different system cache/swap states, so the measured
+0.72 GB swap growth and lower GPU activity are observations rather than
+attributed effects. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-151625.{log,json}`.
