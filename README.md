@@ -103,7 +103,9 @@ These commands create local model directories such as `./Qwen3-4B`, which can th
 
 ```bash
 ANE_PREFILL_BATCH=4                # W-lane prefill batching (default 4, max 32)
-ANE_USE_DIRECT_EVAL=1              # use _ANEClient direct eval path when available (set 0 to force daemon path)
+ANE_USE_DIRECT_EVAL=1              # experimental direct eval; daemon path is default on macOS 27.2.1
+ANE_INT8=1                         # quantize BF16 weights for ANE at compile time
+ANE_CACHE_DIR=/external/cache      # persistent compile markers outside the home directory
 ANE_SPECULATIVE_DECODE=1           # experimental speculative decode for Qwen3
 ANE_SPECULATIVE_BATCH=32           # speculative verify batch size / W-lanes to use (default 32)
 ANE_SPECULATIVE_DRAFT_LAYERS=2     # truncated self-draft depth (default 2)

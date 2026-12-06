@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <algorithm>
 #include <mutex>
+#include <vector>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ftw.h>
@@ -109,7 +111,7 @@ static SEL g_eval_sel = nullptr;
 static SEL g_direct_eval_sel = nullptr;
 static id g_eval_empty_dict = nullptr;
 static bool g_ane_ok = false;
-static bool g_direct_eval_enabled = true;
+static bool g_direct_eval_enabled = false;
 static int g_compile_count = 0;
 static bool g_ane_persist_cache = true;
 static int g_ane_cache_load_count = 0;
@@ -169,7 +171,9 @@ void ane_init() {
         g_eval_sel = sel("evaluateWithQoS:options:request:error:");
         g_direct_eval_sel = sel("doEvaluateDirectWithModel:options:request:qos:error:");
         g_eval_empty_dict = objc_retain_obj(ns_empty_dict());
-        g_direct_eval_enabled = ane_env_enabled("ANE_USE_DIRECT_EVAL", true);
+        // Direct _ANEClient evaluation crashes on macOS 27.2.1 for this
+        // runtime; the daemon evaluation path works on the same kernel.
+        g_direct_eval_enabled = ane_env_enabled("ANE_USE_DIRECT_EVAL", false);
 
         if (g_direct_eval_enabled && g_ANEClient && class_getInstanceMethod(g_ANEClient, g_direct_eval_sel)) {
             id client_alloc = ((id(*)(Class,SEL))objc_msgSend)(g_ANEClient, sel("alloc"));
@@ -191,6 +195,7 @@ void ane_init() {
 }
 
 bool ane_available() { ane_init(); return g_ane_ok; }
+bool ane_use_int8() { ane_init(); return g_ane_use_int8; }
 
 // ============ IOSurface helpers ============
 
@@ -414,8 +419,10 @@ static void mil_append_int8_weight(std::string& s,
 // ============ MIL program generation ============
 
 #define MIL_HEADER \
-    "program(1.0)\n" \
-    "[buildInfo = dict<tensor<string, []>, tensor<string, []>>({{\"coremlc-version\", \"3505.4.1\"}})]\n" \
+    "program(1.3)\n" \
+    "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, " \
+    "{\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, " \
+    "{\"coremltools-version\", \"9.0\"}})]\n" \
     "{\n"
 
 #define SP ANE_SPATIAL
@@ -934,6 +941,66 @@ static ANEKernel* ane_compile_raw(id milText, id wdict,
 
     void* local_pool = objc_autoreleasePoolPush();
 
+    // macOS 27.2 rejects in-memory bundles with more than one weight file.
+    // Pack their chunks into one Core ML blob and update MIL offsets before
+    // constructing the descriptor (whose identifier hashes both inputs).
+    if (wdict) {
+        id keys = ((id(*)(id,SEL))objc_msgSend)(wdict, sel("allKeys"));
+        unsigned long count = ((unsigned long(*)(id,SEL))objc_msgSend)(keys, sel("count"));
+        if (count > 1) {
+            std::vector<std::string> paths;
+            for (unsigned long i = 0; i < count; i++) {
+                id key = ((id(*)(id,SEL,unsigned long))objc_msgSend)(keys, sel("objectAtIndex:"), i);
+                paths.emplace_back(to_cstr(key));
+            }
+            std::sort(paths.begin(), paths.end());
+            const void* milBytes = ((const void*(*)(id,SEL))objc_msgSend)(milText, sel("bytes"));
+            unsigned long milLen = ((unsigned long(*)(id,SEL))objc_msgSend)(milText, sel("length"));
+            std::string mil((const char*)milBytes, milLen);
+            std::vector<uint8_t> merged(64, 0);
+            merged[0] = 0x01;
+            merged[4] = 0x02;
+            for (const auto& path : paths) {
+                id entry = ((id(*)(id,SEL,id))objc_msgSend)(wdict, sel("objectForKey:"), ns_str(path.c_str()));
+                id data = ((id(*)(id,SEL,id))objc_msgSend)(entry, sel("objectForKey:"), ns_str("data"));
+                const auto* bytes = (const uint8_t*)((const void*(*)(id,SEL))objc_msgSend)(data, sel("bytes"));
+                unsigned long len = ((unsigned long(*)(id,SEL))objc_msgSend)(data, sel("length"));
+                if (!bytes || len < 128) {
+                    fprintf(stderr, "ANE: invalid weight blob for %s\n", path.c_str());
+                    objc_autoreleasePoolPop(local_pool);
+                    return nullptr;
+                }
+                merged.resize((merged.size() + 63) & ~(size_t)63, 0);
+                size_t chunk_offset = merged.size();
+                merged.insert(merged.end(), bytes + 64, bytes + len);
+                uint32_t payload_offset = (uint32_t)(chunk_offset + 64);
+                memcpy(merged.data() + chunk_offset + 16, &payload_offset, sizeof(payload_offset));
+                size_t pos = 0;
+                bool found = false;
+                while ((pos = mil.find(path, pos)) != std::string::npos) {
+                    size_t offset_pos = mil.find("offset = tensor<uint64, []>(", pos + path.size());
+                    if (offset_pos == std::string::npos || offset_pos - pos > 80) break;
+                    offset_pos += strlen("offset = tensor<uint64, []>(");
+                    size_t end = mil.find(')', offset_pos);
+                    if (end == std::string::npos || mil.substr(offset_pos, end - offset_pos) != "64") break;
+                    mil.replace(offset_pos, end - offset_pos, std::to_string(chunk_offset));
+                    mil.replace(pos, path.size(), "@model_path/weights/weight.bin");
+                    pos += strlen("@model_path/weights/weight.bin");
+                    found = true;
+                }
+                if (!found) {
+                    fprintf(stderr, "ANE: weight reference missing for %s\n", path.c_str());
+                    objc_autoreleasePoolPop(local_pool);
+                    return nullptr;
+                }
+            }
+            milText = ns_data(mil.data(), mil.size());
+            id key = ns_str("@model_path/weights/weight.bin");
+            id value = ns_weight_entry(ns_data(merged.data(), merged.size()));
+            wdict = ns_dict(&key, &value, 1);
+        }
+    }
+
     // Create descriptor
     id desc = ((id(*)(Class,SEL,id,id,id))objc_msgSend)(
         g_ANEDesc, sel("modelWithMILText:weights:optionsPlist:"),
@@ -975,6 +1042,37 @@ static ANEKernel* ane_compile_raw(id milText, id wdict,
     mkdir_p(markerRoot);
     std::string compiledMarker = markerRoot + "/" + modelId + ".ok";
     mkdir_p(td + "/weights");
+
+    // _ANEInMemoryModel resolves its bundle under the per-user native temp
+    // directory, even when TMPDIR points elsewhere. Keep bytes on the chosen
+    // volume and expose only a symlink at the path the framework opens.
+    char native_temp[PATH_MAX];
+    if (confstr(_CS_DARWIN_USER_TEMP_DIR, native_temp, sizeof(native_temp)) > 0) {
+        std::string native_root(native_temp);
+        if (td.rfind(native_root, 0) != 0) {
+            std::string alias = native_root + modelId;
+            struct stat alias_stat;
+            if (lstat(alias.c_str(), &alias_stat) == 0) {
+                char target[PATH_MAX];
+                ssize_t n = readlink(alias.c_str(), target, sizeof(target) - 1);
+                if (n < 0) {
+                    fprintf(stderr, "ANE: native temp path is not a symlink: %s\n", alias.c_str());
+                    objc_autoreleasePoolPop(local_pool);
+                    return nullptr;
+                }
+                target[n] = '\0';
+                if (td != target) {
+                    fprintf(stderr, "ANE: native temp symlink points elsewhere: %s\n", alias.c_str());
+                    objc_autoreleasePoolPop(local_pool);
+                    return nullptr;
+                }
+            } else if (symlink(td.c_str(), alias.c_str()) != 0) {
+                fprintf(stderr, "ANE: cannot link native temp path to external cache: %s\n", alias.c_str());
+                objc_autoreleasePoolPop(local_pool);
+                return nullptr;
+            }
+        }
+    }
 
     // Write MIL text to file
     const void* milBytes = ((const void*(*)(id,SEL))objc_msgSend)(milText, sel("bytes"));
