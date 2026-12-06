@@ -192,3 +192,24 @@ The monitor additionally samples process-launch latency using a trivial local
 command and stops after three samples over one second, or after three missing
 memory-headroom readings. This is a limited system-stall proxy; it cannot by
 itself establish desktop or OpenClaw responsiveness.
+
+The extended resident run completed eleven consecutive 1024-token requests:
+980.33 seconds of active request time and 1023.57 seconds including startup
+and shutdown. Every request generated the full 1024 tokens, all outputs were
+identical, and the server exited cleanly. Generation stayed within
+11.56–11.93 tokens/s. Later requests had 27.18–28.25 prefill tokens/s and
+2.24–2.33 seconds to first token. Minimum headroom was 3.04 GB; steady
+headroom was 4.16 GB, steady swap-out rate 0 MB/s, ANE activity 99.87%, GPU
+activity 13.55%, CPU 11%, ANE power 1.34 W, and GPU power 0.41 W. The
+process-launch latency proxy's steady median was 1.94 ms. Swap rose 1.57 GB
+overall and stabilized. The user observed both macOS and OpenClaw remaining
+responsive during this run. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-152803.{log,json}`.
+
+An in-run `vmmap -summary` snapshot found 3.9 GB of swapped Foundation
+regions, 77 MB resident IOSurfaces, a 3.9 GB Neural Engine *reserved virtual*
+region, and a 5.0 GB mapped-file range with only 4.4 MB resident. The
+Foundation total is consistent with ANE model data held in the client, but
+`vmmap` does not identify its individual allocation owners. The reserved ANE
+range is not 3.9 GB of physical memory. Raw snapshot:
+`../benchmarks/vmmap-qwen35-4b-sustained-20261206-1538.txt`.
