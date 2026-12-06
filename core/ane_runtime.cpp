@@ -118,6 +118,11 @@ static std::once_flag g_marker_once;
 
 static const std::string& ane_marker_root_dir() {
     std::call_once(g_marker_once, []() {
+        const char* cache_dir = getenv("ANE_CACHE_DIR");
+        if (cache_dir && cache_dir[0]) {
+            g_marker_root = std::string(cache_dir) + "/compiled_markers";
+            return;
+        }
         const char* home = getenv("HOME");
         g_marker_root = std::string(home ? home : "/tmp") + "/Library/Caches/ane_lm/compiled_markers";
     });
