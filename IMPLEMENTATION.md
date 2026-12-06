@@ -245,3 +245,23 @@ SSD. The prepared sequence has 117, 496, 1014, 2040, 4082 and 8117 chat
 tokens; the 8117-token prompt leaves space for a 32-token response under the
 8192-token KV setting. Input files and expected answers are in
 `../benchmarks/context-prompts-20261206-154625/`.
+
+The one-session 8K KV sweep completed all six prompts and exited cleanly in
+737.26 seconds, with no safety stop. Prompt rates for 117, 496, 1014, 2040,
+4082 and 8117 tokens were 19.18, 27.97, 26.31, 26.69, 24.57 and 21.64
+tokens/s. Generation declined from roughly 12 tokens/s on short prompts to
+8.89 tokens/s at 8117. Minimum headroom was 3.20 GB, steady headroom 4.32 GB,
+steady swap-out rate 0 MB/s, ANE activity 75.81%, GPU activity 21.82% and
+CPU 37.6%. The user observed macOS and OpenClaw remaining responsive.
+The retrieval check was exact at 117, 496 and 1014 tokens; it missed one or
+more requested values at 2040, 4082 and 8117. This is a long-context quality
+limit requiring isolation, not a verified accuracy claim for 8K. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-154921.{log,json}` and
+`../benchmarks/qwen35-4b-20261206-154921-quality.json`.
+
+An in-run `vmmap` snapshot after tensor-range remapping showed 1.2 GB of
+mapped-file address space versus 5.0 GB before, while the swapped Foundation
+region remained about 3.9 GB. Later in the sweep, large malloc regions grew
+as KV entries were touched, but the mapped-file range stayed 1.2 GB. Raw
+snapshots: `../benchmarks/vmmap-qwen35-4b-slice-8k-20261206-1550.txt` and
+`../benchmarks/vmmap-qwen35-4b-8k-active-20261206-1557.txt`.
