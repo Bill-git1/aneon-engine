@@ -940,19 +940,16 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
 
             const bool is_linear = layer_types_[L] == LayerType::LinearAttention;
             const int proj_dim = is_linear ? (lin_qkv_dim_ + lin_total_val_) : (full_q_dim_ + 2 * full_kv_dim_);
-            for (int b = 0; b < batch; b++) {
-                if (!ane_matvec(ane_layers_[L].first_proj,
-                                proj_batch.data() + (size_t)b * max_proj_dim,
-                                x_norm_batch.data() + (size_t)b * hidden_size_,
-                                hidden_size_, proj_dim)) {
-                    fprintf(stderr, "ANE first_proj eval failed at layer %d\n", L);
-                    return nullptr;
-                }
+            if (!ane_matvec_batch(ane_layers_[L].first_proj,
+                                  proj_batch.data(), x_norm_batch.data(),
+                                  batch, hidden_size_, proj_dim, packed0, raw_out)) {
+                fprintf(stderr, "ANE first_proj batched eval failed at layer %d\n", L);
+                return nullptr;
             }
 
             for (int b = 0; b < batch; b++) {
                 float* x_norm = x_norm_batch.data() + (size_t)b * hidden_size_;
-                float* proj = proj_batch.data() + (size_t)b * max_proj_dim;
+                float* proj = proj_batch.data() + (size_t)b * proj_dim;
                 float* pre_oproj = pre_oproj_batch.data() + (size_t)b * max_attn_dim;
                 int pos = start_pos + base + b;
 
@@ -1232,7 +1229,7 @@ bool Qwen35Model::forward_batch(Session** sessions, const int* token_ids, const 
         for (int b = 0; b < batch; b++) {
             Session& session = *sessions[b];
             float* x_norm = x_norm_batch.data() + (size_t)b * hidden_size_;
-            float* proj = proj_batch.data() + (size_t)b * max_proj_dim;
+            float* proj = proj_batch.data() + (size_t)b * proj_dim;
             float* pre_oproj = pre_oproj_batch.data() + (size_t)b * max_attn_dim;
             int pos = positions[b];
 
