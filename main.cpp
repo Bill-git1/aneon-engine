@@ -54,6 +54,7 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  --presence-penalty P Presence penalty (default: 1.5)\n");
     fprintf(stderr, "  --frequency-penalty P Frequency penalty (default: 0.0)\n");
     fprintf(stderr, "  --enable-thinking Enable thinking/reasoning mode\n");
+    fprintf(stderr, "  --token-ids       Print JSON token IDs in tokenize mode\n");
     fprintf(stderr, "  --no-ane-cache    Disable persistent ANE compile cache\n");
     fprintf(stderr, "  --port N          Server port for serve mode (default: 8088)\n");
     fprintf(stderr, "  --sessions N      Session pool size for serve mode (default: 4)\n");
@@ -76,6 +77,7 @@ struct Args {
     float top_p = 0.8f;
     bool ane_cache = true;
     bool enable_thinking = false;
+    bool token_ids = false;
     int port = 8088;
     int sessions = 4;
 };
@@ -105,6 +107,8 @@ static Args parse_args(int argc, char* argv[], int start) {
             args.top_p = atof(argv[++i]);
         } else if (strcmp(argv[i], "--enable-thinking") == 0) {
             args.enable_thinking = true;
+        } else if (strcmp(argv[i], "--token-ids") == 0) {
+            args.token_ids = true;
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             args.port = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--sessions") == 0 && i + 1 < argc) {
@@ -620,7 +624,12 @@ int main(int argc, char* argv[]) {
             return 1;
         }
         std::string formatted = format_prompt(tokenizer, args.prompt, args.enable_thinking);
-        printf("%zu\n", tokenizer.encode(formatted).size());
+        std::vector<int> ids = tokenizer.encode(formatted);
+        if (args.token_ids) {
+            printf("%s\n", nlohmann::json(ids).dump().c_str());
+        } else {
+            printf("%zu\n", ids.size());
+        }
         objc_autoreleasePoolPop(pool);
         return 0;
     }
