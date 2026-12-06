@@ -69,13 +69,18 @@ execution are the available proof of ANE activity; a trustworthy percentage
 has not yet been obtained. `powermetrics` requires an administrator password
 on this machine. The benchmark script logs ANE/GPU telemetry, process CPU and
 RSS, memory pressure, swap and thermal status, and terminates inference if
-free memory falls below 10%, swap rises more than 512 MB, or macOS reports a
+free memory falls below 10%, swap rises more than 3 GB by default, or macOS reports a
 thermal warning.
 
 ## Qwen inference and benchmarks
 
-Pending completion of the original checkpoint download. Run the bounded
-benchmark with:
+The original checkpoint download completed on 2026-12-06. The cold run loaded
+all 96 layer kernels and four ANE output-head chunks in 44.6 seconds, but the
+initial 512 MB swap cutoff stopped generation after the text `The capital of`.
+It measured 99.6% peak ANE compute utilization, 1.326 W ANE peak power, and
+GPU activity below the pre-run baseline. The cold-run telemetry is in
+`../benchmarks/qwen35-4b-20261206-100958.json`. The user relaxed the swap
+limit; the next run uses a 3 GB increase cutoff. Run the bounded benchmark with:
 
 ```sh
 python3 scripts/benchmark_qwen35_4b.py --tokens 48
@@ -88,7 +93,6 @@ and swap stay within bounds.
 
 ## Remaining initial checks
 
-- Complete and validate both safetensors shards.
 - Generate a correct Qwen response and measure cold/warm startup, prompt
   processing and generation speed.
 - Record ANE/GPU/CPU, memory, swap, thermal and desktop-responsiveness

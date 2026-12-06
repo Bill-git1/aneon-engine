@@ -43,7 +43,7 @@ def ane_sample():
         return {}
 
 
-def run(prompt, tokens):
+def run(prompt, tokens, max_swap_mb):
     model = PROJECT / "models/Qwen3.5-4B"
     if len(list(model.glob("model.safetensors-*.safetensors"))) != 2:
         raise SystemExit("Original Qwen3.5-4B shards are not complete")
@@ -84,8 +84,9 @@ def run(prompt, tokens):
         samples.append(sample)
         if sample["free_memory_pct"] is not None and sample["free_memory_pct"] < 10:
             stop_reason = "memory free below 10%"
-        if base_swap is not None and sample["swap_used_mb"] is not None and sample["swap_used_mb"] - base_swap > 512:
-            stop_reason = "swap increased by over 512 MB"
+        if (base_swap is not None and sample["swap_used_mb"] is not None
+                and sample["swap_used_mb"] - base_swap > max_swap_mb):
+            stop_reason = f"swap increased by over {max_swap_mb} MB"
         if "No thermal warning" not in sample["thermal_status"]:
             stop_reason = "macOS reported a thermal warning"
         if stop_reason:
@@ -109,6 +110,7 @@ def run(prompt, tokens):
                             and "Forward failed" not in log_text)
     result = {
         "command": cmd, "returncode": returncode, "stop_reason": stop_reason,
+        "max_swap_mb": max_swap_mb,
         "valid_generation": valid_generation,
         "baseline_telemetry": baseline_telemetry,
         "startup_ms_to_prompt": round(load_ms, 1) if load_ms is not None else None,
@@ -136,5 +138,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--prompt", default="Reply in one sentence: What is the capital of France?")
     parser.add_argument("--tokens", type=int, default=48)
+    parser.add_argument("--max-swap-mb", type=int, default=3072)
     args = parser.parse_args()
-    raise SystemExit(run(args.prompt, args.tokens))
+    raise SystemExit(run(args.prompt, args.tokens, args.max_swap_mb))
