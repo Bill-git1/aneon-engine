@@ -214,8 +214,9 @@ private:
 
     // Model data
     std::vector<LayerWeights> layers_;
-    float* embed_tokens_ = nullptr;
-    float* lm_head_ = nullptr;
+    std::unique_ptr<ModelWeights> weights_;
+    const uint16_t* embed_tokens_ = nullptr;
+    const uint16_t* lm_head_ = nullptr;
     float* final_norm_ = nullptr;
 
     std::vector<LayerANEKernels> ane_layers_;

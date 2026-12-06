@@ -1,5 +1,6 @@
 #include "qwen3_5.h"
 #include "../../core/cpu_ops.h"
+#include <ane_lm/common.h>
 #include <cmath>
 #include <fstream>
 #include <sys/stat.h>
@@ -8,6 +9,18 @@
 namespace ane_lm {
 
 using json = nlohmann::json;
+
+// The tied embedding/head is 2.5 GB as F32 for Qwen3.5-4B. Keep the
+// checkpoint's file-backed BF16 mapping and convert only rows in use.
+static void matvec_bf16(float* y, const uint16_t* weights, const float* x,
+                        int out_dim, int in_dim) {
+    for (int row = 0; row < out_dim; row++) {
+        const uint16_t* w = weights + (size_t)row * in_dim;
+        float sum = 0.0f;
+        for (int col = 0; col < in_dim; col++) sum += bf16_to_f32(w[col]) * x[col];
+        y[row] = sum;
+    }
+}
 
 static bool qwen35_profile_serve_batch() {
     static bool enabled = getenv("PROFILE_SERVE_BATCH") != nullptr;
@@ -215,10 +228,6 @@ Qwen35Model::Session::~Session() {
 
 Qwen35Model::~Qwen35Model() {
     default_session_.reset();
-    free(embed_tokens_);
-    if (!tie_word_embeddings_) {
-        free(lm_head_);
-    }
     free(final_norm_);
     free(rope_cos_);
     free(rope_sin_);
@@ -432,20 +441,21 @@ bool Qwen35Model::load(const std::string& model_dir) {
     }
     reset_session(*default_session_);
 
+    weights_ = std::move(sf);
+
     return true;
 }
 
 bool Qwen35Model::load_weights(ModelWeights* sf) {
     char name[256];
 
-    embed_tokens_ = sf->load_bf16_to_f32("model.language_model.embed_tokens.weight",
-                                           (int64_t)vocab_size_ * hidden_size_);
+    embed_tokens_ = sf->get_bf16_ptr("model.language_model.embed_tokens.weight");
     if (!embed_tokens_) return false;
 
     if (tie_word_embeddings_) {
         lm_head_ = embed_tokens_;
     } else {
-        lm_head_ = sf->load_bf16_to_f32("lm_head.weight", (int64_t)vocab_size_ * hidden_size_);
+        lm_head_ = sf->get_bf16_ptr("lm_head.weight");
         if (!lm_head_) return false;
     }
 
@@ -863,9 +873,9 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
     for (int base = 0; base < (int)token_ids.size(); base += batch_size) {
         int batch = std::min(batch_size, (int)token_ids.size() - base);
         for (int b = 0; b < batch; b++) {
-            memcpy(x_batch.data() + (size_t)b * hidden_size_,
+            bf16_to_f32_vec(x_batch.data() + (size_t)b * hidden_size_,
                    embed_tokens_ + (int64_t)token_ids[(size_t)base + b] * hidden_size_,
-                   (size_t)hidden_size_ * sizeof(float));
+                   hidden_size_);
         }
 
         for (int L = 0; L < num_layers_; L++) {
@@ -1083,10 +1093,10 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
         }
         if (!ok) {
             free_lm_head_ane();
-            matvec(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
+            matvec_bf16(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
         }
     } else {
-        matvec(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
+        matvec_bf16(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
     }
 
     return session.logits;
@@ -1127,9 +1137,9 @@ bool Qwen35Model::forward_batch(Session** sessions, const int* token_ids, const 
     mlp_batch.resize((size_t)batch * hidden_size_);
 
     for (int b = 0; b < batch; b++) {
-        memcpy(x_batch.data() + (size_t)b * hidden_size_,
+        bf16_to_f32_vec(x_batch.data() + (size_t)b * hidden_size_,
                embed_tokens_ + (int64_t)token_ids[b] * hidden_size_,
-               (size_t)hidden_size_ * sizeof(float));
+               hidden_size_);
     }
 
     double rms1_ms = 0.0;
@@ -1382,12 +1392,12 @@ bool Qwen35Model::forward_batch(Session** sessions, const int* token_ids, const 
         if (!ok) {
             free_lm_head_ane();
             for (int b = 0; b < batch; b++) {
-                matvec(sessions[b]->logits, lm_head_, x_norm_batch.data() + (size_t)b * hidden_size_, vocab_size_, hidden_size_);
+                matvec_bf16(sessions[b]->logits, lm_head_, x_norm_batch.data() + (size_t)b * hidden_size_, vocab_size_, hidden_size_);
             }
         }
     } else {
         for (int b = 0; b < batch; b++) {
-            matvec(sessions[b]->logits, lm_head_, x_norm_batch.data() + (size_t)b * hidden_size_, vocab_size_, hidden_size_);
+            matvec_bf16(sessions[b]->logits, lm_head_, x_norm_batch.data() + (size_t)b * hidden_size_, vocab_size_, hidden_size_);
         }
     }
     if (do_profile) {
@@ -1404,7 +1414,7 @@ float* Qwen35Model::forward(int token, int pos) {
 }
 
 float* Qwen35Model::forward(Session& session, int token, int pos) {
-    memcpy(session.x, embed_tokens_ + (int64_t)token * hidden_size_, hidden_size_ * sizeof(float));
+    bf16_to_f32_vec(session.x, embed_tokens_ + (int64_t)token * hidden_size_, hidden_size_);
 
     float* pre_oproj = session.scratch_attn;
 
@@ -1477,10 +1487,10 @@ float* Qwen35Model::forward(Session& session, int token, int pos) {
         }
         if (!ok) {
             free_lm_head_ane();
-            matvec(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
+            matvec_bf16(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
         }
     } else {
-        matvec(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
+        matvec_bf16(session.logits, lm_head_, session.x, vocab_size_, hidden_size_);
     }
 
     return session.logits;
