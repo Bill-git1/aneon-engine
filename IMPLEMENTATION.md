@@ -230,6 +230,14 @@ session lifetimes at the default context; long-context behavior remains to
 be measured. Raw evidence:
 `../benchmarks/qwen35-4b-20261206-154654.{log,json}`.
 
+A later 2040-token repeat diagnostic was stopped during the load-to-inference
+transition after three paging samples of 100, 359 and 170 MB/s; reported
+headroom stayed above 3.36 GB and no generation had started. The monitor now
+allows 12 seconds after server readiness for that transition to settle before
+applying the sustained 64 MB/s paging threshold. Its immediate critical
+headroom, disk, thermal and process-stall checks remain active. Raw stopped
+trace: `../benchmarks/qwen35-4b-20261206-160238.{log,json}`.
+
 `ane.cpp tokenize` now counts chat-formatted tokens without loading model
 weights. `scripts/make_context_prompts.py` uses it to build deterministic
 key-value retrieval prompts and an expected-answer manifest on the external

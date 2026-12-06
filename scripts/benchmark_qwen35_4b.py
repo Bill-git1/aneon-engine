@@ -81,6 +81,7 @@ def ane_sample():
 
 
 def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
+        postload_grace_s,
         server=False, requests=1, token_sequence=None, prompt_sequence=None):
     model = PROJECT / "models/Qwen3.5-4B"
     if len(list(model.glob("model.safetensors-*.safetensors"))) != 2:
@@ -197,7 +198,9 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         sample.update(ane_sample())
         samples.append(sample)
         critical_headroom = critical_headroom + 1 if headroom_gb is not None and headroom_gb < 1 else 0
-        after_grace = elapsed >= load_grace_s or load_ms is not None
+        after_grace = (elapsed >= load_grace_s or
+                       (load_ms is not None and
+                        elapsed >= load_ms / 1000 + postload_grace_s))
         low_headroom = low_headroom + 1 if after_grace and headroom_gb is not None and headroom_gb < min_headroom_gb else 0
         paging_rate = max(sample.get("pageouts_mb_s", 0), sample.get("swapouts_mb_s", 0))
         heavy_paging = heavy_paging + 1 if after_grace and paging_rate > max_paging_mb_s else 0
@@ -259,6 +262,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         "safety_policy": {"min_headroom_gb": min_headroom_gb,
                           "max_paging_mb_s": max_paging_mb_s,
                           "load_grace_s": load_grace_s,
+                          "postload_grace_s": postload_grace_s,
                           "critical_headroom_gb": 1, "root_free_floor_gb": 3},
         "valid_generation": valid_generation,
         "generation_completed_before_stop": bool(valid_generation and stop_reason),
@@ -310,6 +314,7 @@ if __name__ == "__main__":
     parser.add_argument("--min-headroom-gb", type=float, default=3)
     parser.add_argument("--max-paging-mb-s", type=float, default=64)
     parser.add_argument("--load-grace-s", type=float, default=75)
+    parser.add_argument("--postload-grace-s", type=float, default=12)
     parser.add_argument("--server", action="store_true", help="Benchmark the resident one-session server")
     parser.add_argument("--requests", type=int, default=5, help="Sequential server requests")
     parser.add_argument("--token-sequence", help="Comma-separated output limits for resident server requests")
@@ -332,4 +337,5 @@ if __name__ == "__main__":
     request_count = len(sequence) if sequence else (len(prompt_sequence) if prompt_sequence else args.requests)
     raise SystemExit(run(args.prompt, args.tokens, args.min_headroom_gb,
                          args.max_paging_mb_s, args.load_grace_s,
+                         args.postload_grace_s,
                          args.server, request_count, sequence, prompt_sequence))
