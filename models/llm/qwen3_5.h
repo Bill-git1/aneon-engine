@@ -181,8 +181,8 @@ private:
     bool attn_output_gate_ = true;
     bool tie_word_embeddings_ = true;
 
-    static constexpr int MAX_SEQ_LEN = 4096;
-    static constexpr int KV_CACHE_CAPACITY = 2048;
+    static constexpr int MAX_SEQ_LEN = 8192;
+    int kv_cache_capacity_ = 2048;
     static constexpr int LM_HEAD_ANE_CHUNK_MAX = 65536;
 
     std::vector<LayerType> layer_types_;
@@ -217,6 +217,10 @@ private:
     std::unique_ptr<ModelWeights> weights_;
     const uint16_t* embed_tokens_ = nullptr;
     const uint16_t* lm_head_ = nullptr;
+    void* embed_mapping_base_ = nullptr;
+    size_t embed_mapping_size_ = 0;
+    void* head_mapping_base_ = nullptr;
+    size_t head_mapping_size_ = 0;
     float* final_norm_ = nullptr;
 
     std::vector<LayerANEKernels> ane_layers_;

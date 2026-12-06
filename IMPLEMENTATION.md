@@ -213,3 +213,19 @@ Foundation total is consistent with ANE model data held in the client, but
 `vmmap` does not identify its individual allocation owners. The reserved ANE
 range is not 3.9 GB of physical memory. Raw snapshot:
 `../benchmarks/vmmap-qwen35-4b-sustained-20261206-1538.txt`.
+
+Further source inspection found that the resident server allocated an unused
+default session in addition to its explicit session, and reset zeroed all
+full-attention KV pages even though the cache length alone controls which
+entries are read. The server now skips the default session and resets KV
+lengths without touching unused pages. The model also remaps only the tied
+BF16 embedding/head tensor after ANE loading and closes both original shard
+mappings. For 4B, the retained tensor range is 1271.4 MB. The KV capacity is
+configurable with `ANE_KV_CACHE_TOKENS` (128–8192; default 2048), with explicit
+bounds checks instead of silently rolling past the chosen full-attention
+context. A two-request, 128-token server regression run returned the exact
+prior greedy output both times and exited cleanly; minimum headroom was
+3.52 GB and steady swap-out rate 0 MB/s. This verifies the new pointer and
+session lifetimes at the default context; long-context behavior remains to
+be measured. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-154654.{log,json}`.

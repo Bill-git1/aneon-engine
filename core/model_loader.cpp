@@ -133,6 +133,12 @@ const uint16_t* ModelWeights::get_bf16_ptr(const char* name) const {
     return sf ? sf->get_bf16_ptr(name) : nullptr;
 }
 
+const uint16_t* ModelWeights::map_bf16_slice(const char* name, void** mapped_base,
+                                             size_t* mapped_size) const {
+    const SafeTensors* sf = owner_for(name);
+    return sf ? sf->map_bf16_slice(name, mapped_base, mapped_size) : nullptr;
+}
+
 float* ModelWeights::load_bf16_to_f32(const char* name, int64_t expected_numel) const {
     const SafeTensors* sf = owner_for(name);
     if (!sf) {

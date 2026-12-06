@@ -15,6 +15,8 @@ public:
 
     const SFTensor* find(const char* name) const;
     const uint16_t* get_bf16_ptr(const char* name) const;
+    const uint16_t* map_bf16_slice(const char* name, void** mapped_base,
+                                   size_t* mapped_size) const;
 
     float* load_bf16_to_f32(const char* name, int64_t expected_numel = -1) const;
     float* load_f32_direct(const char* name, int64_t expected_numel = -1) const;

@@ -45,6 +45,9 @@ public:
     float* load_f32_direct(const char* name, int64_t expected_numel = -1) const;
     float* load_norm_weight(const char* name, int64_t expected_numel) const;
     const uint16_t* get_bf16_ptr(const char* name) const;
+    // Map only this tensor's byte range; caller must munmap(mapped_base, mapped_size).
+    const uint16_t* map_bf16_slice(const char* name, void** mapped_base,
+                                   size_t* mapped_size) const;
 
 private:
     int fd_ = -1;

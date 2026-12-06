@@ -2,8 +2,10 @@
 #include "../../core/cpu_ops.h"
 #include <ane_lm/common.h>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <mutex>
 
 namespace ane_lm {
@@ -228,6 +230,8 @@ Qwen35Model::Session::~Session() {
 
 Qwen35Model::~Qwen35Model() {
     default_session_.reset();
+    if (head_mapping_base_) munmap(head_mapping_base_, head_mapping_size_);
+    if (embed_mapping_base_) munmap(embed_mapping_base_, embed_mapping_size_);
     free(final_norm_);
     free(rope_cos_);
     free(rope_sin_);
@@ -282,8 +286,8 @@ bool Qwen35Model::init_session(Session& session) const {
 
     for (int L = 0; L < num_layers_; L++) {
         if (layer_types_[L] == LayerType::FullAttention) {
-            session.kv_k_cache[L] = (float*)calloc((size_t)KV_CACHE_CAPACITY * num_kv_heads_ * head_dim_, sizeof(float));
-            session.kv_v_cache[L] = (float*)calloc((size_t)KV_CACHE_CAPACITY * num_kv_heads_ * head_dim_, sizeof(float));
+            session.kv_k_cache[L] = (float*)calloc((size_t)kv_cache_capacity_ * num_kv_heads_ * head_dim_, sizeof(float));
+            session.kv_v_cache[L] = (float*)calloc((size_t)kv_cache_capacity_ * num_kv_heads_ * head_dim_, sizeof(float));
             if (!session.kv_k_cache[L] || !session.kv_v_cache[L]) return false;
         }
         if (layer_types_[L] == LayerType::LinearAttention) {
@@ -309,8 +313,8 @@ void Qwen35Model::reset_session(Session& session) const {
         if (layer_types_[L] == LayerType::FullAttention) {
             session.kv_len[L] = 0;
             session.kv_start[L] = 0;
-            memset(session.kv_k_cache[L], 0, (size_t)KV_CACHE_CAPACITY * num_kv_heads_ * head_dim_ * sizeof(float));
-            memset(session.kv_v_cache[L], 0, (size_t)KV_CACHE_CAPACITY * num_kv_heads_ * head_dim_ * sizeof(float));
+            // Entries beyond kv_len are never read. Clearing the entire cache
+            // would fault in up to 512 MB of unused pages for an 8K session.
         }
         if (layer_types_[L] == LayerType::LinearAttention) {
             memset(session.delta_ssm_state[L], 0, (size_t)lin_num_val_heads_ * lin_key_dim_ * lin_val_dim_ * sizeof(float));
@@ -367,6 +371,16 @@ bool Qwen35Model::load(const std::string& model_dir) {
     json j = json::parse(f);
     Qwen35Args args = Qwen35Args::from_json(j);
     apply_args(args);
+    if (const char* env = getenv("ANE_KV_CACHE_TOKENS")) {
+        char* end = nullptr;
+        long requested = strtol(env, &end, 10);
+        if (!*env || *end || requested < 128 || requested > MAX_SEQ_LEN) {
+            fprintf(stderr, "ANE_KV_CACHE_TOKENS must be between 128 and %d\n", MAX_SEQ_LEN);
+            return false;
+        }
+        kv_cache_capacity_ = (int)requested;
+    }
+    LOG("Qwen3.5 full-attention KV capacity: %d tokens\n", kv_cache_capacity_);
 
     // 2. Open model weights (single-file or sharded)
     auto sf = ModelWeights::open(model_dir);
@@ -434,20 +448,47 @@ bool Qwen35Model::load(const std::string& model_dir) {
 
     if (!compile_ane(sf.get(), has_blobs ? blob_dir : "")) { return false; }
 
-    // The CPU uses only embeddings (and the tied or separate output head) after
-    // ANE kernels are loaded. Unmap other checkpoint shards before inference.
+    // The CPU needs only embeddings and the tied or separate output head after
+    // ANE loading. Retain just those tensor ranges, not their whole shards.
     const char* head_name = tie_word_embeddings_
         ? "model.language_model.embed_tokens.weight" : "lm_head.weight";
-    if (sf->release_unused_shards({"model.language_model.embed_tokens.weight", head_name}) < 0) {
-        return false;
+    void* embed_base = nullptr;
+    size_t embed_size = 0;
+    const uint16_t* embed_slice = sf->map_bf16_slice(
+        "model.language_model.embed_tokens.weight", &embed_base, &embed_size);
+    void* head_base = nullptr;
+    size_t head_size = 0;
+    const uint16_t* head_slice = tie_word_embeddings_ ? embed_slice
+        : sf->map_bf16_slice(head_name, &head_base, &head_size);
+    if (embed_slice && head_slice) {
+        embed_tokens_ = embed_slice;
+        lm_head_ = head_slice;
+        embed_mapping_base_ = embed_base;
+        embed_mapping_size_ = embed_size;
+        head_mapping_base_ = head_base;
+        head_mapping_size_ = head_size;
+        sf.reset();
+        LOG("Released checkpoint shards; retained %.1f MB of mapped CPU tensor ranges\n",
+            (embed_size + head_size) / 1e6);
+    } else {
+        if (embed_base) munmap(embed_base, embed_size);
+        if (head_base) munmap(head_base, head_size);
+        if (sf->release_unused_shards({"model.language_model.embed_tokens.weight", head_name}) < 0) {
+            return false;
+        }
+        LOG("Tensor-range mapping unavailable; retained required checkpoint shard(s)\n");
     }
 
-    default_session_ = create_session();
-    if (!default_session_) {
-        fprintf(stderr, "Failed to allocate default Qwen3.5 session\n");
-        return false;
+    if (!getenv("ANE_EXPLICIT_SESSIONS_ONLY")) {
+        default_session_ = create_session();
+        if (!default_session_) {
+            fprintf(stderr, "Failed to allocate default Qwen3.5 session\n");
+            return false;
+        }
+        reset_session(*default_session_);
+    } else {
+        LOG("Skipping unused default session for explicit-session runtime\n");
     }
-    reset_session(*default_session_);
 
     weights_ = std::move(sf);
 
@@ -820,14 +861,14 @@ bool Qwen35Model::forward_full_attn_core(Session& session, int L, float* x, floa
                       rope_cos_row, rope_sin_row);
 
     int slot;
-    if (session.kv_len[L] < KV_CACHE_CAPACITY) {
+    if (session.kv_len[L] < kv_cache_capacity_) {
         slot = session.kv_start[L] + session.kv_len[L];
-        if (slot >= KV_CACHE_CAPACITY) slot -= KV_CACHE_CAPACITY;
+        if (slot >= kv_cache_capacity_) slot -= kv_cache_capacity_;
         session.kv_len[L]++;
     } else {
         slot = session.kv_start[L];
         session.kv_start[L]++;
-        if (session.kv_start[L] >= KV_CACHE_CAPACITY) session.kv_start[L] = 0;
+        if (session.kv_start[L] >= kv_cache_capacity_) session.kv_start[L] = 0;
     }
     size_t kv_stride = (size_t)num_kv_heads_ * head_dim_;
     memcpy(session.kv_k_cache[L] + (size_t)slot * kv_stride, k_raw, kv_stride * sizeof(float));
@@ -835,7 +876,7 @@ bool Qwen35Model::forward_full_attn_core(Session& session, int L, float* x, floa
 
     gqa_attention(pre_oproj, q_gate_raw, session.kv_k_cache[L], session.kv_v_cache[L],
                   num_q_heads_, num_kv_heads_, head_dim_, head_dim_ * 2,
-                  session.kv_start[L], session.kv_len[L], KV_CACHE_CAPACITY);
+                  session.kv_start[L], session.kv_len[L], kv_cache_capacity_);
 
     if (attn_output_gate_) {
         for (int h = 0; h < num_q_heads_; h++) {
@@ -854,6 +895,10 @@ float* Qwen35Model::prefill(const std::vector<int>& token_ids, int start_pos) {
 
 float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids, int start_pos) {
     if (token_ids.empty()) return nullptr;
+    if (start_pos < 0 || (int64_t)start_pos + (int64_t)token_ids.size() > kv_cache_capacity_) {
+        fprintf(stderr, "Qwen3.5 prompt exceeds full-attention KV capacity (%d tokens)\n", kv_cache_capacity_);
+        return nullptr;
+    }
 
     int batch_size = qwen35_prefill_batch_size();
     if (batch_size <= 1 || token_ids.size() == 1) {
@@ -987,14 +1032,14 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
                                       rope_cos_row, rope_sin_row);
 
                     int slot;
-                    if (session.kv_len[L] < KV_CACHE_CAPACITY) {
+                    if (session.kv_len[L] < kv_cache_capacity_) {
                         slot = session.kv_start[L] + session.kv_len[L];
-                        if (slot >= KV_CACHE_CAPACITY) slot -= KV_CACHE_CAPACITY;
+                        if (slot >= kv_cache_capacity_) slot -= kv_cache_capacity_;
                         session.kv_len[L]++;
                     } else {
                         slot = session.kv_start[L];
                         session.kv_start[L]++;
-                        if (session.kv_start[L] >= KV_CACHE_CAPACITY) session.kv_start[L] = 0;
+                        if (session.kv_start[L] >= kv_cache_capacity_) session.kv_start[L] = 0;
                     }
                     size_t kv_stride = (size_t)num_kv_heads_ * head_dim_;
                     memcpy(session.kv_k_cache[L] + (size_t)slot * kv_stride, k_raw, kv_stride * sizeof(float));
@@ -1002,7 +1047,7 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
 
                     gqa_attention(pre_oproj, q_gate_raw, session.kv_k_cache[L], session.kv_v_cache[L],
                                   num_q_heads_, num_kv_heads_, head_dim_, head_dim_ * 2,
-                                  session.kv_start[L], session.kv_len[L], KV_CACHE_CAPACITY);
+                                  session.kv_start[L], session.kv_len[L], kv_cache_capacity_);
 
                     if (attn_output_gate_) {
                         for (int h = 0; h < num_q_heads_; h++) {
@@ -1112,6 +1157,9 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
 
 bool Qwen35Model::forward_batch(Session** sessions, const int* token_ids, const int* positions, int batch) {
     if (!sessions || !token_ids || !positions || batch <= 0) return false;
+    for (int b = 0; b < batch; b++) {
+        if (positions[b] < 0 || positions[b] >= kv_cache_capacity_) return false;
+    }
     if (batch == 1) {
         return forward(*sessions[0], token_ids[0], positions[0]) != nullptr;
     }
@@ -1264,14 +1312,14 @@ bool Qwen35Model::forward_batch(Session** sessions, const int* token_ids, const 
                                   rope_cos_row, rope_sin_row);
 
                 int slot;
-                if (session.kv_len[L] < KV_CACHE_CAPACITY) {
+                if (session.kv_len[L] < kv_cache_capacity_) {
                     slot = session.kv_start[L] + session.kv_len[L];
-                    if (slot >= KV_CACHE_CAPACITY) slot -= KV_CACHE_CAPACITY;
+                    if (slot >= kv_cache_capacity_) slot -= kv_cache_capacity_;
                     session.kv_len[L]++;
                 } else {
                     slot = session.kv_start[L];
                     session.kv_start[L]++;
-                    if (session.kv_start[L] >= KV_CACHE_CAPACITY) session.kv_start[L] = 0;
+                    if (session.kv_start[L] >= kv_cache_capacity_) session.kv_start[L] = 0;
                 }
                 size_t kv_stride = (size_t)num_kv_heads_ * head_dim_;
                 memcpy(session.kv_k_cache[L] + (size_t)slot * kv_stride, k_raw, kv_stride * sizeof(float));
@@ -1279,7 +1327,7 @@ bool Qwen35Model::forward_batch(Session** sessions, const int* token_ids, const 
 
                 gqa_attention(pre_oproj, q_gate_raw, session.kv_k_cache[L], session.kv_v_cache[L],
                               num_q_heads_, num_kv_heads_, head_dim_, head_dim_ * 2,
-                              session.kv_start[L], session.kv_len[L], KV_CACHE_CAPACITY);
+                              session.kv_start[L], session.kv_len[L], kv_cache_capacity_);
 
                 if (attn_output_gate_) {
                     for (int h = 0; h < num_q_heads_; h++) {
@@ -1422,6 +1470,10 @@ float* Qwen35Model::forward(int token, int pos) {
 }
 
 float* Qwen35Model::forward(Session& session, int token, int pos) {
+    if (pos < 0 || pos >= kv_cache_capacity_) {
+        fprintf(stderr, "Qwen3.5 position exceeds full-attention KV capacity (%d tokens)\n", kv_cache_capacity_);
+        return nullptr;
+    }
     bf16_to_f32_vec(session.x, embed_tokens_ + (int64_t)token * hidden_size_, hidden_size_);
 
     float* pre_oproj = session.scratch_attn;

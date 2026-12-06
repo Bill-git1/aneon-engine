@@ -1,5 +1,6 @@
 #include "safetensors.h"
 #include <ane_lm/common.h>
+#include <algorithm>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -309,6 +310,34 @@ const uint16_t* SafeTensors::get_bf16_ptr(const char* name) const {
     const SFTensor* t = find(name);
     if (!t) return nullptr;
     return (const uint16_t*)data(t);
+}
+
+const uint16_t* SafeTensors::map_bf16_slice(const char* name, void** mapped_base,
+                                            size_t* mapped_size) const {
+    if (!mapped_base || !mapped_size) return nullptr;
+    *mapped_base = nullptr;
+    *mapped_size = 0;
+    const SFTensor* t = find(name);
+    if (!t || t->dtype != SFDtype::BF16 || t->data_size == 0) return nullptr;
+
+    size_t offset = (const uint8_t*)data(t) - (const uint8_t*)mmap_base_;
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    size_t aligned = offset - offset % page_size;
+    size_t delta = offset - aligned;
+    size_t length = delta + t->data_size;
+    void* base = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd_, (off_t)aligned);
+    if (base == MAP_FAILED) return nullptr;
+    const uint8_t* mapped = (const uint8_t*)base + delta;
+    size_t check = std::min((size_t)64, t->data_size);
+    if (memcmp(mapped, data(t), check) != 0 ||
+        memcmp(mapped + t->data_size - check,
+               (const uint8_t*)data(t) + t->data_size - check, check) != 0) {
+        munmap(base, length);
+        return nullptr;
+    }
+    *mapped_base = base;
+    *mapped_size = length;
+    return (const uint16_t*)mapped;
 }
 
 // Build ANE weight blob: 128-byte header + FP16 data

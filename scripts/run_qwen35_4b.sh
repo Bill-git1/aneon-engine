@@ -15,6 +15,7 @@ export HF_HOME="$project_dir/cache/huggingface"
 export XDG_CACHE_HOME="$project_dir/cache"
 
 if [ "${ANE_MODE:-generate}" = "serve" ]; then
+  export ANE_EXPLICIT_SESSIONS_ONLY=1
   exec "$repo_dir/build/ane.cpp" serve \
     --model "$model_dir" --sessions 1 --port "${ANE_PORT:-8088}" \
     --temp 0 --top-k 1 --top-p 1 \
