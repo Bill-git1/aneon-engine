@@ -134,3 +134,22 @@ consecutive samples below 3 GB headroom or above 64 MB/s of paging, or when
 root-volume free space falls below 3 GB. Swap growth is recorded, not used as
 a fixed termination trigger. These thresholds are conservative starting
 points for measured adjustment, not a claim that sustained inference is safe.
+
+The first 128-token hash-table prompt with the revised monitor and original
+shard lifetime stopped during prefill: the 51-token prompt had not finished,
+and paging exceeded 64 MB/s for three samples. At the stop, minimum headroom
+was 3.04 GB and swap had risen 4.88 GB. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-151210.{log,json}`.
+
+After ANE kernel loading, Qwen3.5 now releases checkpoint shards that do not
+contain the CPU embedding or output-head weights. For the 4B checkpoint, this
+unmaps the second 3.99 GB shard while retaining the first shard with its tied
+embedding/head. The same 51-token prompt then completed and generated 128
+tokens, with a clean exit: prefill 8.462 tokens/s, generation 11.814 tokens/s,
+40.892 s model initialization, 3.20 GB minimum reclaimable headroom, and
+0.95 GB swap growth during that run. Paging spiked to 496 MB/s during the
+load-to-inference transition, then fell to near zero for most generation
+samples. Different starting swap and system cache states mean these runs are
+not a controlled memory-savings measurement; the release itself and the
+completed run are verified. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-151430.{log,json}`.

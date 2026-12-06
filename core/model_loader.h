@@ -22,6 +22,10 @@ public:
 
     int write_ane_blobs(const std::string& output_dir) const;
 
+    // After ANE kernels are loaded, keep only shards needed by CPU inference.
+    // Returns the number of mappings released, or -1 if a requested tensor is missing.
+    int release_unused_shards(const std::vector<std::string>& keep_tensors);
+
     int shard_count() const { return (int)shards_.size(); }
     const std::vector<std::string>& files() const { return files_; }
 

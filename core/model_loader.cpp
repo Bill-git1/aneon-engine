@@ -170,4 +170,31 @@ int ModelWeights::write_ane_blobs(const std::string& output_dir) const {
     return total;
 }
 
+int ModelWeights::release_unused_shards(const std::vector<std::string>& keep_tensors) {
+    std::unordered_set<const SafeTensors*> keep;
+    for (const auto& name : keep_tensors) {
+        const SafeTensors* owner = owner_for(name.c_str());
+        if (!owner) {
+            fprintf(stderr, "Cannot retain missing tensor: %s\n", name.c_str());
+            return -1;
+        }
+        keep.insert(owner);
+    }
+
+    for (auto it = tensor_owner_.begin(); it != tensor_owner_.end();) {
+        if (keep.count(it->second) == 0) it = tensor_owner_.erase(it);
+        else ++it;
+    }
+    int released = 0;
+    for (size_t i = shards_.size(); i-- > 0;) {
+        if (keep.count(shards_[i].get()) == 0) {
+            shards_.erase(shards_.begin() + i);
+            files_.erase(files_.begin() + i);
+            released++;
+        }
+    }
+    LOG("Released %d unneeded safetensors shard mapping(s) after ANE load\n", released);
+    return released;
+}
+
 } // namespace ane_lm

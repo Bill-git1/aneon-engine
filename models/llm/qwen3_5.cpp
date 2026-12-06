@@ -434,6 +434,14 @@ bool Qwen35Model::load(const std::string& model_dir) {
 
     if (!compile_ane(sf.get(), has_blobs ? blob_dir : "")) { return false; }
 
+    // The CPU uses only embeddings (and the tied or separate output head) after
+    // ANE kernels are loaded. Unmap other checkpoint shards before inference.
+    const char* head_name = tie_word_embeddings_
+        ? "model.language_model.embed_tokens.weight" : "lm_head.weight";
+    if (sf->release_unused_shards({"model.language_model.embed_tokens.weight", head_name}) < 0) {
+        return false;
+    }
+
     default_session_ = create_session();
     if (!default_session_) {
         fprintf(stderr, "Failed to allocate default Qwen3.5 session\n");
