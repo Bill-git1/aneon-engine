@@ -41,23 +41,26 @@ void apply_rope_cached(float* q, float* k, int n_q_heads, int n_kv_heads,
                        int head_dim, int q_head_stride, int k_head_stride,
                        int rot_dim, int pos, float theta,
                        const float* cos_row, const float* sin_row) {
+    // Qwen3.5 uses rotate_half: dimensions [0, rot_dim/2) rotate with
+    // [rot_dim/2, rot_dim), rather than adjacent even/odd pairs.
+    const int half_rot = rot_dim / 2;
     for (int h = 0; h < n_q_heads + n_kv_heads; h++) {
         float* v = (h < n_q_heads) ? q + h * q_head_stride : k + (h - n_q_heads) * k_head_stride;
-        for (int i = 0, j = 0; i < rot_dim; i += 2, j++) {
+        for (int j = 0; j < half_rot; j++) {
             float cos_a, sin_a;
             if (cos_row && sin_row) {
                 cos_a = cos_row[j];
                 sin_a = sin_row[j];
             } else {
-                float freq = 1.0f / powf(theta, (float)i / (float)rot_dim);
+                float freq = 1.0f / powf(theta, (float)(2 * j) / (float)rot_dim);
                 float angle = pos * freq;
                 cos_a = cosf(angle);
                 sin_a = sinf(angle);
             }
-            float v0 = v[i];
-            float v1 = v[i + 1];
-            v[i]     = v0 * cos_a - v1 * sin_a;
-            v[i + 1] = v0 * sin_a + v1 * cos_a;
+            float v0 = v[j];
+            float v1 = v[j + half_rot];
+            v[j] = v0 * cos_a - v1 * sin_a;
+            v[j + half_rot] = v0 * sin_a + v1 * cos_a;
         }
     }
 }
