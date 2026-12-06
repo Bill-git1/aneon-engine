@@ -172,6 +172,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
     samples = []
     stop_reason = None
     low_headroom = 0
+    sustained_critical_headroom = 0
     heavy_paging = 0
     critical_headroom = 0
     slow_system = 0
@@ -198,9 +199,14 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         sample.update(ane_sample())
         samples.append(sample)
         critical_headroom = critical_headroom + 1 if headroom_gb is not None and headroom_gb < 1 else 0
+        sustained_critical_headroom = (sustained_critical_headroom + 1
+                                      if headroom_gb is not None and headroom_gb < 1.5 else 0)
         after_grace = (elapsed >= load_grace_s or
                        (load_ms is not None and
                         elapsed >= load_ms / 1000 + postload_grace_s))
+        # The configured headroom is an operating target, not an abort line.
+        # Stable swap and brief compression are acceptable; terminate on
+        # sustained critical headroom, paging, or responsiveness loss below.
         low_headroom = low_headroom + 1 if after_grace and headroom_gb is not None and headroom_gb < min_headroom_gb else 0
         paging_rate = max(sample.get("pageouts_mb_s", 0), sample.get("swapouts_mb_s", 0))
         heavy_paging = heavy_paging + 1 if after_grace and paging_rate > max_paging_mb_s else 0
@@ -208,8 +214,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         missing_memory = missing_memory + 1 if after_grace and headroom_gb is None else 0
         if critical_headroom >= 2:
             stop_reason = "critical reclaimable memory headroom for two samples"
-        elif low_headroom >= 3:
-            stop_reason = "reclaimable memory headroom below target for three samples"
+        elif sustained_critical_headroom >= 3:
+            stop_reason = "reclaimable memory headroom below 1.5 GB for three samples"
         elif heavy_paging >= 3:
             stop_reason = "heavy paging for three samples"
         elif slow_system >= 3:
@@ -263,7 +269,9 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                           "max_paging_mb_s": max_paging_mb_s,
                           "load_grace_s": load_grace_s,
                           "postload_grace_s": postload_grace_s,
-                          "critical_headroom_gb": 1, "root_free_floor_gb": 3},
+                          "critical_headroom_gb": 1,
+                          "sustained_critical_headroom_gb": 1.5,
+                          "root_free_floor_gb": 3},
         "valid_generation": valid_generation,
         "generation_completed_before_stop": bool(valid_generation and stop_reason),
         "baseline_telemetry": baseline_telemetry,
@@ -295,6 +303,9 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         "steady_compressions_mb_s": steady_median("compressions_mb_s"),
         "steady_responsiveness_probe_ms": steady_median("responsiveness_probe_ms"),
         "headroom_min_gb": min((s["headroom_gb"] for s in samples if s["headroom_gb"] is not None), default=None),
+        "headroom_below_target_samples": sum(
+            s["headroom_gb"] is not None and s["headroom_gb"] < min_headroom_gb
+            for s in samples if s["phase"] == "inference"),
         "root_free_min_gb": min((s["root_free_gb"] for s in samples), default=None),
         "paging_peak_mb_s": max((max(s.get("pageouts_mb_s", 0), s.get("swapouts_mb_s", 0)) for s in samples), default=0),
         "swap_delta_mb": round(max((s["swap_used_mb"] - base_swap for s in samples
@@ -310,6 +321,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--prompt", default="Reply in one sentence: What is the capital of France?")
+    parser.add_argument("--prompt-file", type=Path, help="Read the raw user prompt from a UTF-8 file")
     parser.add_argument("--tokens", type=int, default=48)
     parser.add_argument("--min-headroom-gb", type=float, default=3)
     parser.add_argument("--max-paging-mb-s", type=float, default=64)
@@ -321,6 +333,8 @@ if __name__ == "__main__":
     parser.add_argument("--prompt-sequence-file", type=Path,
                         help="JSON array of prompts for sequential resident requests")
     args = parser.parse_args()
+    if args.prompt_file:
+        args.prompt = args.prompt_file.read_text()
     sequence = ([int(x) for x in args.token_sequence.split(",")]
                 if args.token_sequence else None)
     prompt_sequence = json.loads(args.prompt_sequence_file.read_text()) if args.prompt_sequence_file else None
