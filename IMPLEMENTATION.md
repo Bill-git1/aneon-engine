@@ -265,3 +265,18 @@ region remained about 3.9 GB. Later in the sweep, large malloc regions grew
 as KV entries were touched, but the mapped-file range stayed 1.2 GB. Raw
 snapshots: `../benchmarks/vmmap-qwen35-4b-slice-8k-20261206-1550.txt` and
 `../benchmarks/vmmap-qwen35-4b-8k-active-20261206-1557.txt`.
+
+The 2040-token retrieval failure was reproducible in two consecutive requests
+after a fresh load: both returned exactly the same preceding-line values for
+K0059 and K0119. That excludes session reuse as the immediate cause. The same
+prompt with `ANE_PREFILL_BATCH=1` returned the identical wrong answer, so the
+four-lane prefill path is also not the immediate cause. One-token prefill
+processed 2040 tokens at 11.755 tokens/s versus 26.10–26.53 tokens/s with
+four lanes. Model capability, INT8 quantization and underlying attention
+implementation remain possible causes; a reference comparison is still
+needed before assigning blame. The diagnostic runs exited cleanly. After
+shutdown, macOS reported 74% reclaimable memory free. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-160411.{log,json}`,
+`../benchmarks/qwen35-4b-20261206-160411-quality.json`,
+`../benchmarks/qwen35-4b-20261206-160749.{log,json}`, and
+`../benchmarks/qwen35-4b-20261206-160749-quality.json`.
