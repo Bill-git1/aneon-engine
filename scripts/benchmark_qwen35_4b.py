@@ -130,6 +130,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         nonlocal client_error
         if not ready.wait(timeout=120):
             client_error = "server did not become ready"
+            if proc.poll() is None:
+                proc.terminate()
             return
         try:
             for number in range(1, requests + 1):
@@ -140,7 +142,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                            "presence_penalty": 0, "repeat_penalty": 1}
                 at = time.monotonic()
                 with socket.create_connection(("127.0.0.1", server_port), timeout=30) as sock:
-                    sock.settimeout(max(120, requested_tokens / 3))
+                    sock.settimeout(max(120, len(request_prompt) / 10,
+                                        requested_tokens / 3))
                     sock.sendall((json.dumps(request) + "\n").encode())
                     response = json.loads(sock.makefile("r").readline())
                 request_results.append({"elapsed_s": round(time.monotonic() - at, 2),
@@ -149,13 +152,18 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                                         "response": response})
                 if not response.get("ok"):
                     break
-            with socket.create_connection(("127.0.0.1", server_port), timeout=10) as sock:
-                sock.sendall(b'{"shutdown":true}\n')
-                shutdown = json.loads(sock.makefile("r").readline())
-                if not shutdown.get("ok"):
-                    client_error = "server rejected shutdown"
         except (OSError, ValueError) as exc:
             client_error = str(exc)
+        finally:
+            if proc.poll() is None:
+                try:
+                    with socket.create_connection(("127.0.0.1", server_port), timeout=10) as sock:
+                        sock.sendall(b'{"shutdown":true}\n')
+                        shutdown = json.loads(sock.makefile("r").readline())
+                        if not shutdown.get("ok"):
+                            client_error = "server rejected shutdown"
+                except (OSError, ValueError) as exc:
+                    client_error = client_error or f"shutdown failed: {exc}"
 
     client = threading.Thread(target=client_worker, daemon=True) if server else None
     if client:
