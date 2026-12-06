@@ -88,8 +88,8 @@ observation.
 The cold run loaded all 96 layer kernels and four ANE output-head chunks, but
 the initial 512 MB swap cutoff stopped generation after `The capital of`. It
 measured 99.6% peak ANE compute utilization and 1.326 W peak ANE power. The
-warm run generated the complete Paris answer, then the 3 GB swap cutoff
-terminated the process during teardown; its sample interval observed a 4.3 GB
+warm run generated the complete Paris answer and printed its timing summary,
+then the 3 GB swap cutoff terminated the process; its sample interval observed a 4.3 GB
 increase before termination. Neither run exited cleanly. Raw logs and JSON:
 `../benchmarks/qwen35-4b-20261206-100958.{log,json}` and
 `../benchmarks/qwen35-4b-20261206-101441.{log,json}`. Run the bounded
