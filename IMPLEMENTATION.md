@@ -326,3 +326,59 @@ shutdown, macOS reported 74% reclaimable memory free. Raw evidence:
   converting the same checkpoint to F16 GGUF on the external SSD, and comparing
   deterministic outputs at the 1024/2048 boundary. Keep production inference
   ANE-only and retain the memory/desktop monitor.
+
+## Phase 3 long-context diagnosis and correction (2026-12-06)
+
+The CPU-only `llama.cpp` reference was built with `GGML_METAL=OFF` and Apple
+Accelerate BLAS from upstream commit `d270642`. The original Qwen3.5-4B shards
+were converted to BF16 and Q8_0 GGUF under `../reference/`; converter logs are
+`../benchmarks/phase3-gguf-{conversion,q8-conversion}.log`. BF16 CPU decoding
+was impractically slow on this 16 GB laptop, so the Q8_0 conversion was used
+for full retrieval comparisons. It uses the same checkpoint, chat template,
+token IDs and greedy decoding, with independent weight quantization. The
+`llama-completion --file` option removes one final newline; the prompt
+preparation script adds a compensating newline. Verbose logs confirmed exact
+token-ID parity at 117, 2040 and 8117 tokens. Q8_0 answered all three audit
+prompts exactly. Raw reference logs:
+`../benchmarks/phase3-llama-q8-{128,2048,8192}.log`.
+
+Two native numerical errors were found by comparing against the official
+Qwen3.5 recurrence and RoPE equations:
+
+1. `ssm_step` read the key from the old DeltaNet state before applying decay.
+   The official recurrence decays the state first, then computes the key read
+   and correction. Fixed in `dd6680b`; a focused test measured a maximum
+   state/output error of `2.98e-8` against the reference equation. After this
+   fix, the ANE run answered exactly at 2040 tokens (previously two values
+   came from preceding rows). The monitored run achieved 26.346 prompt
+   tokens/s, 11.210 generation tokens/s, 7.36 GB minimum reclaimable headroom,
+   no swap growth and clean exit. Raw evidence:
+   `../benchmarks/qwen35-4b-20261206-212318.{log,json}`.
+2. `apply_rope_cached` rotated adjacent dimension pairs. The official Qwen3.5
+   text attention uses `rotate_half`, pairing the first and second halves of
+   the rotary dimensions. Fixed in `650fd44`; the cached and uncached focused
+   tests agreed exactly with the rotate-half equation. Before this fix, a
+   six-request resident sweep was exact through 4082 tokens but still missed
+   the middle value at 8117 tokens. Raw evidence:
+   `../benchmarks/qwen35-4b-20261206-212601.{log,json}` and its
+   `-quality.json` report. After the RoPE fix, the resident two-request run
+   answered exactly at both 2040 and 8117 tokens. The 8117-token prefill rate
+   was 22.19 tokens/s, generation 9.10 tokens/s, minimum reclaimable headroom
+   3.84 GB, zero swap growth, steady swap-out 0 MB/s, and clean exit. Raw
+   evidence: `../benchmarks/qwen35-4b-20261206-214137.{log,json}` and its
+   `-quality.json` report.
+
+The monitored BF16 ANE attempt was stopped before a full answer because
+headroom fell below 1.5 GB for three samples, with heavy swap activity during
+initialization. It cannot isolate INT8 quantization on this 16 GB machine;
+the correctness fixes were independently established in the CPU math paths.
+Raw BF16 attempt: `../benchmarks/qwen35-4b-20261206-212021.{log,json}`.
+The safety monitor now treats 3 GB as an operating target, while retaining
+abort conditions for sustained critical headroom, heavy paging, thermal
+warnings and responsiveness stalls. The 2048-token default KV capacity also
+caused one early diagnostic to stop during generation at position 2048; later
+tests allocate sufficient KV slots explicitly.
+
+The exact 8K result is one deterministic audit case, not a complete claim of
+8K reliability. Additional needle positions, content and prompt lengths are
+still required, followed by 16K/32K checks where memory permits.
