@@ -206,6 +206,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
 
     std::mutex mu;
     std::condition_variable cv;
+    bool stopping = false;
     std::vector<std::unique_ptr<ServeRequest>> pending;
     std::vector<std::unique_ptr<ServeRequest>> active;
     std::vector<std::unique_ptr<Qwen35Model::Session>> available_sessions;
@@ -247,7 +248,8 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     std::thread scheduler([&] {
         while (true) {
             std::unique_lock<std::mutex> lock(mu);
-            cv.wait(lock, [&] { return !pending.empty() || !active.empty(); });
+            cv.wait(lock, [&] { return stopping || !pending.empty() || !active.empty(); });
+            if (stopping && pending.empty() && active.empty()) break;
 
             while (!pending.empty() && !available_sessions.empty()) {
                 auto req = std::move(pending.front());
@@ -363,7 +365,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
             cv.notify_all();
         }
     });
-    scheduler.detach();
+    // Join the scheduler before destroying the model and its reusable sessions.
 
     while (true) {
         int client_fd = accept(server_fd, nullptr, nullptr);
@@ -379,6 +381,17 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
         }
 
         nlohmann::json in = nlohmann::json::parse(line, nullptr, false);
+        if (!in.is_discarded() && in.contains("shutdown") &&
+            in["shutdown"].is_boolean() && in["shutdown"].get<bool>()) {
+            write_json_line(client_fd, {{"ok", true}, {"shutdown", true}});
+            close(client_fd);
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                stopping = true;
+            }
+            cv.notify_all();
+            break;
+        }
         if (in.is_discarded() || !in.contains("prompt") || !in["prompt"].is_string()) {
             write_json_line(client_fd, {{"ok", false}, {"error", "invalid request"}});
             close(client_fd);
@@ -406,6 +419,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     }
 
     close(server_fd);
+    scheduler.join();
     return 0;
 }
 

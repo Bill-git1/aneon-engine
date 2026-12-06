@@ -163,3 +163,16 @@ The two runs started with different system cache/swap states, so the measured
 0.72 GB swap growth and lower GPU activity are observations rather than
 attributed effects. Raw evidence:
 `../benchmarks/qwen35-4b-20261206-151625.{log,json}`.
+
+The existing loopback `serve` mode now accepts a local shutdown request and
+joins its scheduler before releasing the model. `scripts/run_qwen35_4b.sh`
+selects this mode with `ANE_MODE=serve`, limits it to one reusable session,
+and keeps the same external cache and INT8 settings. The benchmark script can
+exercise the resident server under the same system monitor with `--server`.
+Five consecutive 51-prompt/128-generation-token requests completed with one
+42.7 s startup and a clean server exit. All outputs were identical. Prefill
+was 14.95 tokens/s on the first request and 27.26–28.76 tokens/s on requests
+2–5; generation was 12.11–12.23 tokens/s. Minimum reported headroom was
+3.36 GB; swap rose 1.09 GB across the entire 107 s run and paging did not
+remain above the 64 MB/s threshold. Raw evidence:
+`../benchmarks/qwen35-4b-20261206-151931.{log,json}`.

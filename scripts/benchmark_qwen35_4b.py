@@ -3,7 +3,9 @@
 
 import argparse
 import json
+import os
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -65,7 +67,8 @@ def ane_sample():
         return {}
 
 
-def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s):
+def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
+        server=False, requests=1):
     model = PROJECT / "models/Qwen3.5-4B"
     if len(list(model.glob("model.safetensors-*.safetensors"))) != 2:
         raise SystemExit("Original Qwen3.5-4B shards are not complete")
@@ -74,26 +77,72 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_path = output_dir / f"qwen35-4b-{stamp}.log"
     json_path = output_dir / f"qwen35-4b-{stamp}.json"
-    cmd = [str(REPO / "scripts/run_qwen35_4b.sh"), prompt, str(tokens)]
+    cmd = [str(REPO / "scripts/run_qwen35_4b.sh")]
+    env = os.environ.copy()
+    server_port = None
+    if server:
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            server_port = reservation.getsockname()[1]
+        env.update({"ANE_MODE": "serve", "ANE_PORT": str(server_port)})
+    else:
+        cmd.extend((prompt, str(tokens)))
     baseline_telemetry = ane_sample()
     base_swap = swap_mb()
     started = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1, env=env)
     lines = []
     load_ms = None
+    ready = threading.Event()
+    request_results = []
+    client_error = None
 
     def read_output():
         nonlocal load_ms
         with log_path.open("w") as log:
             for line in proc.stdout:
-                if line.startswith('Prompt: "') and load_ms is None:
+                if ((line.startswith('Prompt: "') or
+                     (server and "serve listening on" in line)) and load_ms is None):
                     load_ms = (time.monotonic() - started) * 1000
+                    ready.set()
                 lines.append(line)
                 log.write(line)
                 log.flush()
 
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
+
+    def client_worker():
+        nonlocal client_error
+        if not ready.wait(timeout=120):
+            client_error = "server did not become ready"
+            return
+        try:
+            for number in range(1, requests + 1):
+                request = {"id": number, "prompt": prompt, "max_tokens": tokens,
+                           "temp": 0, "top_k": 1, "top_p": 1,
+                           "presence_penalty": 0, "repeat_penalty": 1}
+                at = time.monotonic()
+                with socket.create_connection(("127.0.0.1", server_port), timeout=30) as sock:
+                    sock.settimeout(max(120, tokens / 3))
+                    sock.sendall((json.dumps(request) + "\n").encode())
+                    response = json.loads(sock.makefile("r").readline())
+                request_results.append({"elapsed_s": round(time.monotonic() - at, 2),
+                                        "response": response})
+                if not response.get("ok"):
+                    break
+            with socket.create_connection(("127.0.0.1", server_port), timeout=10) as sock:
+                sock.sendall(b'{"shutdown":true}\n')
+                shutdown = json.loads(sock.makefile("r").readline())
+                if not shutdown.get("ok"):
+                    client_error = "server rejected shutdown"
+        except (OSError, ValueError) as exc:
+            client_error = str(exc)
+
+    client = threading.Thread(target=client_worker, daemon=True) if server else None
+    if client:
+        client.start()
     samples = []
     stop_reason = None
     low_headroom = 0
@@ -145,16 +194,25 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s):
         returncode = proc.wait()
         stop_reason = stop_reason or "termination timeout"
     reader.join(timeout=2)
+    if client:
+        client.join(timeout=2)
     total_s = time.monotonic() - started
     log_text = "".join(lines)
     prompt_match = re.search(r"Prompt: (\d+) tokens, ([\d.]+) tokens-per-sec", log_text)
     generation_match = re.search(r"Generation: (\d+) tokens, ([\d.]+) tokens-per-sec", log_text)
-    valid_generation = bool(prompt_match and generation_match
-                            and int(prompt_match.group(1)) > 0
-                            and int(generation_match.group(1)) > 0
-                            and "Forward failed" not in log_text)
+    valid_generation = (len(request_results) == requests and client_error is None and
+                        all(r["response"].get("ok") and
+                            r["response"].get("generation_tokens", 0) > 0
+                            for r in request_results)) if server else bool(
+                                prompt_match and generation_match
+                                and int(prompt_match.group(1)) > 0
+                                and int(generation_match.group(1)) > 0
+                                and "Forward failed" not in log_text)
+    first_response = request_results[0]["response"] if request_results else {}
     result = {
         "command": cmd, "returncode": returncode, "stop_reason": stop_reason,
+        "server": server, "server_port": server_port, "requests": requests if server else 1,
+        "request_results": request_results if server else None, "client_error": client_error,
         "safety_policy": {"min_headroom_gb": min_headroom_gb,
                           "max_paging_mb_s": max_paging_mb_s,
                           "load_grace_s": load_grace_s,
@@ -164,10 +222,14 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s):
         "baseline_telemetry": baseline_telemetry,
         "startup_ms_to_prompt": round(load_ms, 1) if load_ms is not None else None,
         "total_s": round(total_s, 2),
-        "prompt_tokens": int(prompt_match.group(1)) if prompt_match else None,
-        "prompt_tps": float(prompt_match.group(2)) if prompt_match else None,
-        "generation_tokens": int(generation_match.group(1)) if generation_match else None,
-        "generation_tps": float(generation_match.group(2)) if generation_match else None,
+        "prompt_tokens": first_response.get("prompt_tokens") if server else
+            (int(prompt_match.group(1)) if prompt_match else None),
+        "prompt_tps": first_response.get("prompt_tps") if server else
+            (float(prompt_match.group(2)) if prompt_match else None),
+        "generation_tokens": first_response.get("generation_tokens") if server else
+            (int(generation_match.group(1)) if generation_match else None),
+        "generation_tps": first_response.get("generation_tps") if server else
+            (float(generation_match.group(2)) if generation_match else None),
         "ane_utilization_peak_pct": max((s.get("ane_utilization_pct", 0) for s in samples), default=0),
         "ane_power_peak_watts": max((s.get("ane_power_watts", 0) for s in samples), default=0),
         "gpu_active_peak_pct": max((s.get("gpu_active_pct", 0) for s in samples), default=0),
@@ -180,7 +242,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s):
         "log": str(log_path), "samples": samples,
     }
     json_path.write_text(json.dumps(result, indent=2) + "\n")
-    print(json.dumps({k: v for k, v in result.items() if k != "samples"}, indent=2))
+    print(json.dumps({k: v for k, v in result.items() if k not in ("samples", "request_results")}, indent=2))
     print(f"Telemetry: {json_path}")
     return returncode if returncode else (0 if valid_generation else 1)
 
@@ -192,6 +254,9 @@ if __name__ == "__main__":
     parser.add_argument("--min-headroom-gb", type=float, default=3)
     parser.add_argument("--max-paging-mb-s", type=float, default=64)
     parser.add_argument("--load-grace-s", type=float, default=75)
+    parser.add_argument("--server", action="store_true", help="Benchmark the resident one-session server")
+    parser.add_argument("--requests", type=int, default=5, help="Sequential server requests")
     args = parser.parse_args()
     raise SystemExit(run(args.prompt, args.tokens, args.min_headroom_gb,
-                         args.max_paging_mb_s, args.load_grace_s))
+                         args.max_paging_mb_s, args.load_grace_s,
+                         args.server, args.requests))
