@@ -81,7 +81,7 @@ def ane_sample():
 
 
 def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
-        server=False, requests=1, token_sequence=None):
+        server=False, requests=1, token_sequence=None, prompt_sequence=None):
     model = PROJECT / "models/Qwen3.5-4B"
     if len(list(model.glob("model.safetensors-*.safetensors"))) != 2:
         raise SystemExit("Original Qwen3.5-4B shards are not complete")
@@ -134,7 +134,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         try:
             for number in range(1, requests + 1):
                 requested_tokens = token_sequence[number - 1] if token_sequence else tokens
-                request = {"id": number, "prompt": prompt, "max_tokens": requested_tokens,
+                request_prompt = prompt_sequence[number - 1] if prompt_sequence else prompt
+                request = {"id": number, "prompt": request_prompt, "max_tokens": requested_tokens,
                            "temp": 0, "top_k": 1, "top_p": 1,
                            "presence_penalty": 0, "repeat_penalty": 1}
                 at = time.monotonic()
@@ -144,6 +145,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                     response = json.loads(sock.makefile("r").readline())
                 request_results.append({"elapsed_s": round(time.monotonic() - at, 2),
                                         "requested_tokens": requested_tokens,
+                                        "prompt_chars": len(request_prompt),
                                         "response": response})
                 if not response.get("ok"):
                     break
@@ -244,6 +246,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         "command": cmd, "returncode": returncode, "stop_reason": stop_reason,
         "server": server, "server_port": server_port, "requests": requests if server else 1,
         "token_sequence": token_sequence,
+        "prompt_sequence_count": len(prompt_sequence) if prompt_sequence else None,
         "request_results": request_results if server else None, "client_error": client_error,
         "safety_policy": {"min_headroom_gb": min_headroom_gb,
                           "max_paging_mb_s": max_paging_mb_s,
@@ -302,13 +305,23 @@ if __name__ == "__main__":
     parser.add_argument("--server", action="store_true", help="Benchmark the resident one-session server")
     parser.add_argument("--requests", type=int, default=5, help="Sequential server requests")
     parser.add_argument("--token-sequence", help="Comma-separated output limits for resident server requests")
+    parser.add_argument("--prompt-sequence-file", type=Path,
+                        help="JSON array of prompts for sequential resident requests")
     args = parser.parse_args()
     sequence = ([int(x) for x in args.token_sequence.split(",")]
                 if args.token_sequence else None)
+    prompt_sequence = json.loads(args.prompt_sequence_file.read_text()) if args.prompt_sequence_file else None
     if sequence and (not args.server or any(x <= 0 for x in sequence)):
         parser.error("--token-sequence requires --server and positive token counts")
     if args.requests <= 0:
         parser.error("--requests must be positive")
+    if prompt_sequence is not None and (not args.server or not isinstance(prompt_sequence, list)
+                                        or not prompt_sequence or
+                                        not all(isinstance(x, str) for x in prompt_sequence)):
+        parser.error("--prompt-sequence-file requires --server and a nonempty JSON string array")
+    if sequence and prompt_sequence and len(sequence) != len(prompt_sequence):
+        parser.error("token and prompt sequences must have equal length")
+    request_count = len(sequence) if sequence else (len(prompt_sequence) if prompt_sequence else args.requests)
     raise SystemExit(run(args.prompt, args.tokens, args.min_headroom_gb,
                          args.max_paging_mb_s, args.load_grace_s,
-                         args.server, len(sequence) if sequence else args.requests, sequence))
+                         args.server, request_count, sequence, prompt_sequence))

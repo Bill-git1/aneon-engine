@@ -34,11 +34,13 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  %s generate --model <path> [--prompt <text>] [options]\n", prog);
     fprintf(stderr, "  %s chat --model <path> [options]\n", prog);
     fprintf(stderr, "  %s convert --model <path>\n", prog);
+    fprintf(stderr, "  %s tokenize --model <path> --prompt <text>\n", prog);
     fprintf(stderr, "  %s serve --model <path> [options]\n", prog);
     fprintf(stderr, "\nSubcommands:\n");
     fprintf(stderr, "  generate    Single-shot text generation\n");
     fprintf(stderr, "  chat        Interactive multi-turn chat\n");
     fprintf(stderr, "  convert     Convert model weights from BF16 to FP16\n");
+    fprintf(stderr, "  tokenize    Count chat-formatted prompt tokens without loading model weights\n");
     fprintf(stderr, "  serve       Single-process concurrent generation server\n");
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --model <path>    Path to target model directory (required)\n");
@@ -585,9 +587,10 @@ int main(int argc, char* argv[]) {
     bool is_generate = (strcmp(subcmd, "generate") == 0);
     bool is_chat = (strcmp(subcmd, "chat") == 0);
     bool is_convert = (strcmp(subcmd, "convert") == 0);
+    bool is_tokenize = (strcmp(subcmd, "tokenize") == 0);
     bool is_serve = (strcmp(subcmd, "serve") == 0);
 
-    if (!is_generate && !is_chat && !is_convert && !is_serve) {
+    if (!is_generate && !is_chat && !is_convert && !is_tokenize && !is_serve) {
         fprintf(stderr, "Unknown subcommand: %s\n\n", subcmd);
         print_usage(argv[0]);
         objc_autoreleasePoolPop(pool);
@@ -609,6 +612,17 @@ int main(int argc, char* argv[]) {
         int ret = cmd_convert(args);
         objc_autoreleasePoolPop(pool);
         return ret;
+    }
+    if (is_tokenize) {
+        Tokenizer tokenizer;
+        if (!tokenizer.init(args.model_dir)) {
+            objc_autoreleasePoolPop(pool);
+            return 1;
+        }
+        std::string formatted = format_prompt(tokenizer, args.prompt, args.enable_thinking);
+        printf("%zu\n", tokenizer.encode(formatted).size());
+        objc_autoreleasePoolPop(pool);
+        return 0;
     }
 
     LOG("=== ane.cpp: Apple Neural Engine LLM Inference ===\n");

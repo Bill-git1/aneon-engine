@@ -229,3 +229,11 @@ prior greedy output both times and exited cleanly; minimum headroom was
 session lifetimes at the default context; long-context behavior remains to
 be measured. Raw evidence:
 `../benchmarks/qwen35-4b-20261206-154654.{log,json}`.
+
+`ane.cpp tokenize` now counts chat-formatted tokens without loading model
+weights. `scripts/make_context_prompts.py` uses it to build deterministic
+key-value retrieval prompts and an expected-answer manifest on the external
+SSD. The prepared sequence has 117, 496, 1014, 2040, 4082 and 8117 chat
+tokens; the 8117-token prompt leaves space for a 32-token response under the
+8192-token KV setting. Input files and expected answers are in
+`../benchmarks/context-prompts-20261206-154625/`.
