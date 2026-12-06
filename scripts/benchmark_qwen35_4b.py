@@ -103,8 +103,13 @@ def run(prompt, tokens):
     log_text = "".join(lines)
     prompt_match = re.search(r"Prompt: (\d+) tokens, ([\d.]+) tokens-per-sec", log_text)
     generation_match = re.search(r"Generation: (\d+) tokens, ([\d.]+) tokens-per-sec", log_text)
+    valid_generation = bool(prompt_match and generation_match
+                            and int(prompt_match.group(1)) > 0
+                            and int(generation_match.group(1)) > 0
+                            and "Forward failed" not in log_text)
     result = {
         "command": cmd, "returncode": returncode, "stop_reason": stop_reason,
+        "valid_generation": valid_generation,
         "baseline_telemetry": baseline_telemetry,
         "startup_ms_to_prompt": round(load_ms, 1) if load_ms is not None else None,
         "total_s": round(total_s, 2),
@@ -124,7 +129,7 @@ def run(prompt, tokens):
     json_path.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({k: v for k, v in result.items() if k != "samples"}, indent=2))
     print(f"Telemetry: {json_path}")
-    return returncode
+    return returncode if returncode else (0 if valid_generation else 1)
 
 
 if __name__ == "__main__":
