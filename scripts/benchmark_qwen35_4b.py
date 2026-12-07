@@ -136,6 +136,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                 proc.terminate()
             return
         try:
+            prior_responses = {}
             for number in range(1, requests + 1):
                 requested_tokens = token_sequence[number - 1] if token_sequence else tokens
                 request_prompt = prompt_sequence[number - 1] if prompt_sequence else prompt
@@ -145,6 +146,12 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                 if request_sequence:
                     request.pop("prompt")
                     request.update(request_sequence[number - 1])
+                    replace_from = request.pop("replace_response_from", None)
+                    if replace_from is not None:
+                        if replace_from not in prior_responses or not isinstance(request.get("formatted_prompt"), str):
+                            raise ValueError("replace_response_from requires a prior response and formatted_prompt")
+                        request["formatted_prompt"] = request["formatted_prompt"].replace(
+                            "__PRIOR_ASSISTANT__", prior_responses[replace_from]["text"])
                     request_prompt = request.get("prompt", request.get("formatted_prompt", ""))
                     requested_tokens = request.get("max_tokens", tokens)
                 at = time.monotonic()
@@ -157,6 +164,7 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
                                         "requested_tokens": requested_tokens,
                                         "prompt_chars": len(request_prompt),
                                         "response": response})
+                prior_responses[number] = response
                 if not response.get("ok"):
                     break
         except (OSError, ValueError) as exc:
