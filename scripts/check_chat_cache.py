@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 
@@ -25,6 +26,9 @@ def main():
         "all_requests_succeeded": all(item.get("ok") for item in
                                        (first, cached, invalidate, fresh)),
         "first_turn_has_answer": bool(first.get("text")),
+        "first_values_exact": (re.findall(r"\b[0-9A-F]{10}\b", first.get("text", "")) ==
+                               manifest["expected_first_values"] if
+                               manifest.get("expected_first_values") else True),
         "chat_prefix_reused": cached.get("reused_prompt_tokens") == manifest["shared_tokens"] and
                               cached.get("prefill_tokens", 0) > 0,
         "unrelated_request_invalidated": invalidate.get("reused_prompt_tokens") == 0,
