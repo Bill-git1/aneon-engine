@@ -2,6 +2,7 @@
 """Run one bounded Qwen inference and record system telemetry as JSON."""
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -83,7 +84,7 @@ def ane_sample():
 def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         postload_grace_s,
         server=False, requests=1, token_sequence=None, prompt_sequence=None,
-        request_sequence=None):
+        request_sequence=None, http_mode=False):
     model = PROJECT / "models/Qwen3.5-4B"
     if len(list(model.glob("model.safetensors-*.safetensors"))) != 2:
         raise SystemExit("Original Qwen3.5-4B shards are not complete")
@@ -99,7 +100,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             server_port = reservation.getsockname()[1]
-        env.update({"ANE_MODE": "serve", "ANE_PORT": str(server_port)})
+        env.update({"ANE_MODE": "http" if http_mode else "serve",
+                    "ANE_PORT": str(server_port)})
     else:
         cmd.extend((prompt, str(tokens)))
     baseline_telemetry = ane_sample()
@@ -118,7 +120,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         with log_path.open("w") as log:
             for line in proc.stdout:
                 if ((line.startswith('Prompt: "') or
-                     (server and "serve listening on" in line)) and load_ms is None):
+                     (server and (("http listening on" if http_mode else
+                                   "serve listening on") in line))) and load_ms is None):
                     load_ms = (time.monotonic() - started) * 1000
                     ready.set()
                 lines.append(line)
@@ -140,6 +143,73 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
             for number in range(1, requests + 1):
                 requested_tokens = token_sequence[number - 1] if token_sequence else tokens
                 request_prompt = prompt_sequence[number - 1] if prompt_sequence else prompt
+                if http_mode:
+                    request = (dict(request_sequence[number - 1]) if request_sequence else
+                               {"model": "qwen3.5-4b-ane",
+                                "messages": [{"role": "user", "content": request_prompt}],
+                                "max_tokens": requested_tokens, "temperature": 0,
+                                "stream": False})
+                    replace_from = request.pop("replace_response_from", None)
+                    if replace_from is not None:
+                        prior = prior_responses[replace_from]
+                        prior_text = (prior.get("text") if prior.get("stream") else
+                                      prior["choices"][0]["message"].get("content", ""))
+                        def replace_prior(value):
+                            if isinstance(value, str):
+                                return value.replace("__PRIOR_ASSISTANT__", prior_text)
+                            if isinstance(value, list):
+                                return [replace_prior(item) for item in value]
+                            if isinstance(value, dict):
+                                return {key: replace_prior(item) for key, item in value.items()}
+                            return value
+                        request = replace_prior(request)
+                    request_prompt = json.dumps(request.get("messages", []))
+                    requested_tokens = request.get("max_tokens", tokens)
+                    at = time.monotonic()
+                    connection = http.client.HTTPConnection("127.0.0.1", server_port,
+                        timeout=max(120, len(request_prompt) / 10, requested_tokens / 3))
+                    try:
+                        connection.request("POST", "/v1/chat/completions",
+                                           body=json.dumps(request),
+                                           headers={"Content-Type": "application/json"})
+                        raw = connection.getresponse()
+                        if request.get("stream") and raw.status == 200:
+                            chunks = []
+                            first_delta_ms = None
+                            while line := raw.readline():
+                                if line.startswith(b"data: "):
+                                    value = line[6:].decode().strip()
+                                    if value == "[DONE]":
+                                        break
+                                    chunk = json.loads(value)
+                                    chunks.append(chunk)
+                                    if first_delta_ms is None and chunk.get("choices") and (
+                                        chunk["choices"][0]["delta"].get("content") or
+                                        chunk["choices"][0]["delta"].get("tool_calls")):
+                                        first_delta_ms = round((time.monotonic() - at) * 1000, 2)
+                            response = {"stream": True, "chunks": chunks,
+                                        "text": "".join(c["choices"][0]["delta"].get("content", "")
+                                                      for c in chunks if c.get("choices")),
+                                        "usage": next((c["usage"] for c in reversed(chunks)
+                                                       if "usage" in c), None),
+                                        "finish_reason": next((c["choices"][0]["finish_reason"]
+                                                               for c in reversed(chunks)
+                                                               if c.get("choices") and
+                                                               c["choices"][0]["finish_reason"]), None),
+                                        "ttft_ms": first_delta_ms}
+                        else:
+                            response = json.loads(raw.read())
+                        response["http_status"] = raw.status
+                    finally:
+                        connection.close()
+                    request_results.append({"elapsed_s": round(time.monotonic() - at, 2),
+                                            "requested_tokens": requested_tokens,
+                                            "prompt_chars": len(request_prompt),
+                                            "response": response})
+                    prior_responses[number] = response
+                    if raw.status != 200:
+                        break
+                    continue
                 request = {"id": number, "prompt": request_prompt, "max_tokens": requested_tokens,
                            "temp": 0, "top_k": 1, "top_p": 1,
                            "presence_penalty": 0, "repeat_penalty": 1}
@@ -172,11 +242,19 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         finally:
             if proc.poll() is None:
                 try:
-                    with socket.create_connection(("127.0.0.1", server_port), timeout=10) as sock:
-                        sock.sendall(b'{"shutdown":true}\n')
-                        shutdown = json.loads(sock.makefile("r").readline())
-                        if not shutdown.get("ok"):
-                            client_error = "server rejected shutdown"
+                    if http_mode:
+                        connection = http.client.HTTPConnection("127.0.0.1", server_port, timeout=10)
+                        connection.request("POST", "/shutdown", body="")
+                        shutdown = json.loads(connection.getresponse().read())
+                        connection.close()
+                        if shutdown.get("status") != "shutting_down":
+                            client_error = "HTTP server rejected shutdown"
+                    else:
+                        with socket.create_connection(("127.0.0.1", server_port), timeout=10) as sock:
+                            sock.sendall(b'{"shutdown":true}\n')
+                            shutdown = json.loads(sock.makefile("r").readline())
+                            if not shutdown.get("ok"):
+                                client_error = "server rejected shutdown"
                 except (OSError, ValueError) as exc:
                     client_error = client_error or f"shutdown failed: {exc}"
 
@@ -258,8 +336,11 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
     prompt_match = re.search(r"Prompt: (\d+) tokens, ([\d.]+) tokens-per-sec", log_text)
     generation_match = re.search(r"Generation: (\d+) tokens, ([\d.]+) tokens-per-sec", log_text)
     valid_generation = (len(request_results) == requests and client_error is None and
-                        all(r["response"].get("ok") and
-                            r["response"].get("generation_tokens", 0) > 0
+                        all((r["response"].get("http_status") == 200 and
+                             (r["response"].get("usage") or {}).get("completion_tokens", 0) > 0)
+                            if http_mode else
+                            (r["response"].get("ok") and
+                             r["response"].get("generation_tokens", 0) > 0)
                             for r in request_results)) if server else bool(
                                 prompt_match and generation_match
                                 and int(prompt_match.group(1)) > 0
@@ -275,7 +356,8 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
 
     result = {
         "command": cmd, "returncode": returncode, "stop_reason": stop_reason,
-        "server": server, "server_port": server_port, "requests": requests if server else 1,
+        "server": server, "http_mode": http_mode, "server_port": server_port,
+        "requests": requests if server else 1,
         "token_sequence": token_sequence,
         "prompt_sequence_count": len(prompt_sequence) if prompt_sequence else None,
         "request_sequence_count": len(request_sequence) if request_sequence else None,
@@ -293,11 +375,13 @@ def run(prompt, tokens, min_headroom_gb, max_paging_mb_s, load_grace_s,
         "startup_ms_to_prompt": round(load_ms, 1) if load_ms is not None else None,
         "ttft_ms": first_response.get("ttft_ms") if server else None,
         "total_s": round(total_s, 2),
-        "prompt_tokens": first_response.get("prompt_tokens") if server else
+        "prompt_tokens": ((first_response.get("usage") or {}).get("prompt_tokens") if http_mode else
+                          first_response.get("prompt_tokens")) if server else
             (int(prompt_match.group(1)) if prompt_match else None),
         "prompt_tps": first_response.get("prompt_tps") if server else
             (float(prompt_match.group(2)) if prompt_match else None),
-        "generation_tokens": first_response.get("generation_tokens") if server else
+        "generation_tokens": ((first_response.get("usage") or {}).get("completion_tokens") if http_mode else
+                              first_response.get("generation_tokens")) if server else
             (int(generation_match.group(1)) if generation_match else None),
         "generation_tps": first_response.get("generation_tps") if server else
             (float(generation_match.group(2)) if generation_match else None),
@@ -343,6 +427,7 @@ if __name__ == "__main__":
     parser.add_argument("--load-grace-s", type=float, default=75)
     parser.add_argument("--postload-grace-s", type=float, default=12)
     parser.add_argument("--server", action="store_true", help="Benchmark the resident one-session server")
+    parser.add_argument("--http", action="store_true", help="Benchmark the OpenAI-compatible HTTP server")
     parser.add_argument("--requests", type=int, default=5, help="Sequential server requests")
     parser.add_argument("--token-sequence", help="Comma-separated output limits for resident server requests")
     parser.add_argument("--prompt-sequence-file", type=Path,
@@ -350,6 +435,8 @@ if __name__ == "__main__":
     parser.add_argument("--request-sequence-file", type=Path,
                         help="JSON array of full request objects for sequential resident requests")
     args = parser.parse_args()
+    if args.http:
+        args.server = True
     if args.prompt_file:
         args.prompt = args.prompt_file.read_text()
     sequence = ([int(x) for x in args.token_sequence.split(",")]
@@ -369,7 +456,8 @@ if __name__ == "__main__":
     if request_sequence is not None and (
         not args.server or not isinstance(request_sequence, list) or not request_sequence or
         any(not isinstance(req, dict) or
-            (isinstance(req.get("prompt"), str) == isinstance(req.get("formatted_prompt"), str))
+            (not isinstance(req.get("messages"), list) if args.http else
+             (isinstance(req.get("prompt"), str) == isinstance(req.get("formatted_prompt"), str)))
             for req in request_sequence)
     ):
         parser.error("--request-sequence-file requires --server and requests with exactly one prompt field")
@@ -382,4 +470,4 @@ if __name__ == "__main__":
                          args.max_paging_mb_s, args.load_grace_s,
                          args.postload_grace_s,
                          args.server, request_count, sequence, prompt_sequence,
-                         request_sequence))
+                         request_sequence, args.http))
