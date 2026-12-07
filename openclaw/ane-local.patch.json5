@@ -1,0 +1,49 @@
+{
+  // Optional agent only. Apply after the ANE HTTP service and OpenClaw tests pass.
+  models: {
+    mode: "merge",
+    providers: {
+      "ane-local": {
+        baseUrl: "http://127.0.0.1:8088/v1",
+        api: "openai-completions",
+        auth: "none",
+        timeoutSeconds: 600,
+        localService: {
+          command: "/path/to/aneon-project/ane.cpp/scripts/run_qwen35_4b.sh",
+          cwd: "/path/to/aneon-project/ane.cpp",
+          env: {
+            ANE_MODE: "http",
+            ANE_PORT: "8088",
+            ANE_KV_CACHE_TOKENS: "6144",
+          },
+          healthUrl: "http://127.0.0.1:8088/health",
+          readyTimeoutMs: 120000,
+          idleStopMs: 0,
+        },
+        models: [{
+          id: "qwen3.5-4b-ane",
+          name: "Qwen3.5 4B native ANE (experimental)",
+          reasoning: false,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 6144,
+          maxTokens: 512,
+        }],
+      },
+    },
+  },
+  agents: {
+    entries: {
+      "ane-local": {
+        name: "ANE Local (experimental)",
+        model: { primary: "ane-local/qwen3.5-4b-ane", fallbacks: [] },
+        workspace: "/path/to/aneon-project/openclaw-workspace",
+        skills: [],
+        tools: {
+          profile: "coding",
+          allow: ["read", "exec", "memory_search", "memory_get"],
+        },
+      },
+    },
+  },
+}
