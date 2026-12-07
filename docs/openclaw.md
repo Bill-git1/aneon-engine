@@ -11,9 +11,18 @@ export ANEON_ROOT=/Volumes/EXTERNAL/AI
 cp "$HOME/.openclaw/openclaw.json" "$ANEON_ROOT/cache/openclaw-before-aneon.json"
 chmod 600 "$ANEON_ROOT/cache/openclaw-before-aneon.json"
 cp "$ANEON_ROOT/aneon-engine/openclaw/aneon-local.patch.json5" "$ANEON_ROOT/cache/aneon-local.patch.json5"
+mkdir -p "$ANEON_ROOT/cache/aneon-workspace"
+cp "$ANEON_ROOT/aneon-engine/openclaw/workspace/"*.md "$ANEON_ROOT/cache/aneon-workspace/"
 ~~~
 
-Edit the private copy and replace the example engine, model, cache and workspace paths. Validate before applying:
+Edit the private copy and replace the example engine, model, cache, workspace
+and external-volume paths. Validate before applying:
+
+The five short workspace files keep OpenClaw's fixed prompt within the tested
+6,144-token profile. A new empty workspace can be populated with much longer
+default bootstrap files. Inspect `/context detail` if OpenClaw reports context
+overflow before the first turn; shorten only this optional agent's workspace
+instructions or tool profile. Do not alter another agent's workspace.
 
 ~~~sh
 openclaw --version
@@ -25,7 +34,13 @@ openclaw agents list
 
 OpenClaw merges this provider and agent into the existing configuration. The ANEon agent uses a per-agent coding profile limited to read, exec, memory_search and memory_get, with skills disabled. An unrestricted OpenClaw fixed prompt plus tools exceeded 8K before conversation history in the M4 test. Do not widen the tool list without measuring the resulting prompt and memory use.
 
-The localService block can start the ANEon process when selected. It uses a 120-second readiness deadline and a 600-second provider timeout for cold load and slow prefill. If you run the server yourself first, OpenClaw can reuse the healthy localhost service. An optional [LaunchAgent](service.md) can own the service instead; remove localService from the private provider config when using it to avoid a startup race. Model files and caches stay on the configured external volume.
+The localService block can start the ANEon process when selected. It uses a
+120-second readiness deadline, a 600-second provider timeout and a 15-minute
+idle shutdown for an OpenClaw-started process. If you run the server yourself
+first, OpenClaw can reuse the healthy localhost service. An optional
+[LaunchAgent](service.md) can own the service instead; remove localService from
+the private provider config when using it to avoid a startup race. Model files
+and caches stay on the configured external volume.
 
 ## Use the optional agent
 
@@ -49,6 +64,25 @@ Check http://127.0.0.1:8088/health or run curl --fail http://127.0.0.1:8088/heal
 ## Memory and compaction
 
 The 6K isolated test completed two agent turns and a real file-reading tool call with at least 3.68 GB reclaimable headroom. OpenClaw compacted the conversation before the second turn because its fixed prompt and tools consumed about 4K tokens. Cross-turn ANE prefix reuse was therefore not demonstrated in that test. An 8K two-turn run completed but dropped to 1.76 GB minimum headroom and grew swap by 3.87 GB. Keep the conservative 6K profile on a 16 GB machine.
+
+The installed Gateway was also tested with the short dedicated workspace. A
+fresh 6K agent turn called the real `read` tool, returned the fixture value and
+shut down cleanly. The monitored run had 3.52 GB minimum headroom, zero median
+steady swap-out and 2.12 ms median desktop probe time. A two-turn Gateway run
+answered its first turn but compacted before the second and exceeded a
+200-second client deadline; its compaction summary was truncated by the small
+foreground budget. Keep short sessions or start a fresh ANEon conversation
+for longer tool tasks until this path is improved. The isolated two-turn result
+should not be taken as proof that every installed Gateway configuration can
+complete the same history.
+
+OpenClaw's `localService` also started ANEon from a stopped state and answered a
+fresh `PING` turn. The monitored 108.32-second run had a transient 2.08 GB
+minimum headroom around model readiness; from 70–110 seconds its minimum was
+3.36 GB.
+Swap grew by 5.39 GB, with zero median steady swap-out and 3.88 ms median
+desktop probe time. The service responded to graceful shutdown. These startup
+figures are separate from the fresh read-tool result above.
 
 OpenClaw's compaction is a safety mechanism. Do not disable it globally to chase cache hits. Reduce per-agent tool and skill overhead, or use a machine with more memory, before testing longer histories. The HTTP API itself passed exact-prefix and branch-invalidation checks.
 

@@ -47,6 +47,41 @@
       "clean_exit": true,
       "private_raw_id": "phase4-openclaw-agent-20261207-071617"
     },
+    "openclaw_live_gateway_6k_read_tool": {
+      "agent_turns": 1,
+      "read_tool_executed": true,
+      "answer_contains_fixture_value": true,
+      "minimum_reclaimable_headroom_gb": 3.52,
+      "swap_growth_mb": 2286.19,
+      "median_steady_swapout_mb_per_second": 0,
+      "median_desktop_probe_ms": 2.12,
+      "peak_ane_utilization_percent": 94.7,
+      "clean_exit": true,
+      "private_raw_id": "aneon-live-openclaw-20261207-082452"
+    },
+    "openclaw_live_gateway_6k_two_turn": {
+      "first_turn_correct": true,
+      "second_turn_completed": false,
+      "second_turn_compacted": true,
+      "second_turn_client_timeout_seconds": 200,
+      "minimum_reclaimable_headroom_gb": 2.4,
+      "swap_growth_mb": 3606.88,
+      "clean_server_exit": true,
+      "private_raw_id": "aneon-live-openclaw-20261207-081730"
+    },
+    "openclaw_live_autostart_6k": {
+      "started_without_server_running": true,
+      "answer_correct": true,
+      "elapsed_seconds": 108.32,
+      "minimum_reclaimable_headroom_gb": 2.08,
+      "minimum_70_to_110_seconds_gb": 3.36,
+      "swap_growth_mb": 5388.25,
+      "median_steady_swapout_mb_per_second": 0,
+      "median_desktop_probe_ms": 3.88,
+      "peak_ane_utilization_percent": 92.13,
+      "clean_server_shutdown": true,
+      "private_raw_id": "aneon-live-autostart-20261207-164631"
+    },
     "retrieval": {
       "about_8k": "three ANE prompts exact; CPU reference comparisons",
       "about_12k": "two seeded prompts exact, limited evidence",

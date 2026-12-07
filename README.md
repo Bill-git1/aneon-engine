@@ -85,10 +85,11 @@ These are separate runs with different prompts and monitoring windows; do not co
 | --- | --- |
 | 980-second resident run, eleven 1,024-token responses | 11.56–11.93 generated tokens/s; 99.87% steady ANE activity; minimum 3.04 GB reclaimable headroom; zero steady swap-out |
 | 8K two-turn cache comparison | 7,985 prompt tokens reused; cached prefill 2.16 s versus 139.45 s fresh; identical output token IDs; minimum 3.36 GB headroom |
-| 4K-capacity HTTP integration | All 25 monitored API checks passed; 4.11% median steady GPU activity; minimum 3.36 GB headroom; clean exit |
+| 4K-capacity HTTP integration | All 26 monitored API checks passed; 4.11% median steady GPU activity; minimum 3.36 GB headroom; clean exit |
 | Optional 6K OpenClaw agent, two turns and read tool | Correct answer and tool execution; minimum 3.68 GB headroom; 1.87 GB swap growth; conversation compacted before the second turn |
+| Installed OpenClaw Gateway, fresh 6K read-tool turn | Real `read` call and correct fixture value; minimum 3.52 GB headroom; 94.7% peak ANE activity; zero median steady swap-out |
 
-Swap growth can occur during loading and use. The monitored runs reported responsive process-launch probes; the intended operating target is roughly 3 GB reclaimable headroom. Wider context and fuller OpenClaw tool sets can use substantially more memory. See [benchmark methods and raw evidence](docs/benchmarks.md).
+Swap growth can occur during loading and use. The monitored runs reported responsive process-launch probes; the intended operating target is roughly 3 GB reclaimable headroom. Wider context and fuller OpenClaw tool sets can use substantially more memory. The installed Gateway's second conversation turn also hit a 200-second client deadline after compaction; see [OpenClaw integration](docs/openclaw.md) and [benchmark methods](docs/benchmarks.md).
 
 ## Weights and execution precision
 

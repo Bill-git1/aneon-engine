@@ -16,10 +16,11 @@
             ANEON_DATA_DIR: "/path/to/external-cache",
             ANEON_PORT: "8088",
             ANEON_CONTEXT_TOKENS: "6144",
+            ANEON_REQUIRED_VOLUME: "/path/to/external-volume",
           },
           healthUrl: "http://127.0.0.1:8088/health",
           readyTimeoutMs: 120000,
-          idleStopMs: 0,
+          idleStopMs: 900000,
         },
         models: [{
           id: "qwen3.5-4b-ane",

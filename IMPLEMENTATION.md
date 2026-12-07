@@ -1,6 +1,6 @@
 # ANEon Engine implementation log
 
-Updated: 2026-12-06 (Europe/London)
+Updated: 2026-12-07 (Europe/London)
 
 Development uses an external APFS workspace for the checkout, model weights,
 build artifacts and caches. The original OpenClaw configuration was left
@@ -515,7 +515,7 @@ OpenClaw configuration remains unchanged pending API and correctness tests.
 ## Phase 4 native HTTP and extended context (2026-12-07)
 
 The Phase 3 state is preserved by Git tag `phase3-ane-prefix-cache` at
-`22752c3`; `phase2-ane-baseline` remains in place. The Qwen KV capacity can
+`phase3-ane-prefix-cache`; `phase2-ane-baseline` remains in place. The Qwen KV capacity can
 now be configured through `ANE_KV_CACHE_TOKENS` up to 32768. Capacity is not
 a claim of correctness at that length: only the Phase 3 8K probes have been
 validated with multiple ANE and CPU-reference prompts.
@@ -635,3 +635,55 @@ although the HTTP integration test exercised a 16-tool memory-injected
 request. Test harnesses remove `localService` from temporary configs so
 OpenClaw cannot restart an unmonitored second model process after a safety
 stop. The active OpenClaw configuration remains untouched.
+
+## Public release preparation and live OpenClaw deployment
+
+The `aneon-engine` public fork retains the original `skyfallsin/ane.cpp`
+ancestry at `b87bf57356c26025853a60cddfe4b58784ee4fda`. The 54
+unpublished local commits were rewritten to remove external-volume paths and
+use the GitHub no-reply identity for local authorship. Upstream authorship is
+unchanged. The Phase 2, 3 and 4 milestone tags were retained against the
+rewritten local commits. The release-branch/tag audit covered 250 reachable
+blobs: no credential markers, local machine paths or private IP addresses
+were found, and no blob exceeded 2 MB. Model weights and local benchmark logs
+remain outside the repository. A private pre-rewrite Git bundle is retained
+on the external volume.
+
+A clean arm64 checkout configured and built with pinned dependency sources;
+its HTTP protocol test and `aneon --help` passed. The binary has no Metal
+framework linkage. The optional LaunchAgent renderer passed `plutil -lint`,
+and a loaded-model SIGTERM test exited cleanly.
+
+The installed OpenClaw 2026.12.3 configuration was backed up privately before
+adding `aneon-local`. A structural comparison showed only the optional agent,
+provider and `models.mode` added; the original default agent and providers
+were unchanged. The active Gateway requires agent requests without `--local`;
+that flag is reserved for offline state ownership. OpenClaw initially seeded
+the new agent workspace with 19 KB of default bootstrap files, causing a 6K
+fixed-prompt overflow. The dedicated workspace now uses 689 bytes of concise
+instructions. The original files are backed up privately.
+
+A fresh live Gateway turn made a real `read` tool call and returned the fixture
+value. The monitored 125.31-second run had 3.52 GB minimum reclaimable
+headroom, 2.29 GB swap growth, zero median steady swap-out, 94.7% peak ANE
+activity and a 2.12 ms median desktop probe. It exited cleanly. Raw evidence:
+`../benchmarks/aneon-live-openclaw-20261207-082452.json` and the agent
+transcript in the private OpenClaw state.
+
+A live two-turn Gateway run answered `PING` first, but OpenClaw compacted
+before the second turn and the client timed out after 200 seconds. Its
+compaction summary was truncated to fit the 6K budget. The server exited
+cleanly without a monitor stop; the run reached 2.40 GB minimum headroom and
+3.61 GB swap growth. Evidence:
+`../benchmarks/aneon-live-openclaw-20261207-081730.json`. The 6K isolated
+two-turn success does not generalize to this active Gateway configuration.
+
+The restored `localService` uses a mounted-volume guard and 15-minute idle
+shutdown. From a stopped state, OpenClaw launched ANEon on demand, answered
+`PING` and accepted a graceful `/shutdown`. The monitored run completed in
+108.32 seconds, peaked at 92.13% ANE activity, and had zero median steady
+swap-out with a 3.88 ms median desktop probe. Its 2.08 GB minimum headroom
+occurred around model readiness; minimum headroom from 70–110 seconds was
+3.36 GB.
+Swap grew 5.39 GB with short paging bursts but no sustained heavy paging.
+Evidence: `../benchmarks/aneon-live-autostart-20261207-164631.json`.
