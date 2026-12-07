@@ -4,6 +4,7 @@
 #include "../../core/ane_runtime.h"
 #include "../../core/sampling.h"
 #include <nlohmann/json.hpp>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -160,7 +161,9 @@ public:
     float* prefill(const std::vector<int>& token_ids, int start_pos = 0) override;
     float* forward(Session& session, int token_id, int pos);
     bool forward_batch(Session** sessions, const int* token_ids, const int* positions, int batch);
-    float* prefill(Session& session, const std::vector<int>& token_ids, int start_pos = 0);
+    float* prefill(Session& session, const std::vector<int>& token_ids,
+                   int start_pos = 0,
+                   const std::function<bool()>& should_cancel = {});
     std::unique_ptr<Session> create_session() const;
     void reset_session(Session& session) const;
     void save_state(const Session& session, StateSnapshot& snapshot) const;

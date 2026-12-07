@@ -965,7 +965,8 @@ float* Qwen35Model::prefill(const std::vector<int>& token_ids, int start_pos) {
     return prefill(*default_session_, token_ids, start_pos);
 }
 
-float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids, int start_pos) {
+float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
+                           int start_pos, const std::function<bool()>& should_cancel) {
     if (token_ids.empty()) return nullptr;
     if (start_pos < 0 || (int64_t)start_pos + (int64_t)token_ids.size() > kv_cache_capacity_) {
         fprintf(stderr, "Qwen3.5 prompt exceeds full-attention KV capacity (%d tokens)\n", kv_cache_capacity_);
@@ -976,6 +977,7 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
     if (batch_size <= 1 || token_ids.size() == 1) {
         float* logits = nullptr;
         for (int i = 0; i < (int)token_ids.size(); i++) {
+            if (should_cancel && should_cancel()) return nullptr;
             logits = forward(session, token_ids[i], start_pos + i);
             if (!logits) return nullptr;
         }
@@ -996,6 +998,7 @@ float* Qwen35Model::prefill(Session& session, const std::vector<int>& token_ids,
     float* last_hidden = nullptr;
 
     for (int base = 0; base < (int)token_ids.size(); base += batch_size) {
+        if (should_cancel && should_cancel()) return nullptr;
         int batch = std::min(batch_size, (int)token_ids.size() - base);
         for (int b = 0; b < batch; b++) {
             bf16_to_f32_vec(x_batch.data() + (size_t)b * hidden_size_,
