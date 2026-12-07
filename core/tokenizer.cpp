@@ -122,4 +122,33 @@ std::string Tokenizer::apply_chat_template(
     return jinja::render_string_parts(parts);
 }
 
+std::string Tokenizer::apply_chat_template(
+    const nlohmann::ordered_json& messages,
+    const nlohmann::ordered_json& tools,
+    bool add_generation_prompt,
+    bool enable_thinking) const
+{
+    if (chat_template_.empty()) {
+        throw std::runtime_error("No chat template available");
+    }
+    if (!messages.is_array() || !tools.is_array()) {
+        throw std::invalid_argument("messages and tools must be arrays");
+    }
+    jinja::lexer lex;
+    auto lexer_res = lex.tokenize(chat_template_);
+    auto prog = jinja::parse_from_tokens(lexer_res);
+    jinja::context ctx(lexer_res.source);
+    nlohmann::ordered_json payload = {
+        {"messages", messages}, {"tools", tools},
+        {"add_generation_prompt", add_generation_prompt},
+        {"enable_thinking", enable_thinking},
+        {"bos_token", bos_token_}, {"eos_token", eos_token_},
+    };
+    jinja::global_from_json(ctx, payload, false);
+    jinja::runtime rt(ctx);
+    auto results = rt.execute(prog);
+    auto parts = jinja::runtime::gather_string_parts(results);
+    return jinja::render_string_parts(parts);
+}
+
 } // namespace ane_lm

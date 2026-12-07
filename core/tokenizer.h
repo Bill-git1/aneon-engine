@@ -1,6 +1,7 @@
 #pragma once
 
 #include <tokenizers_cpp.h>
+#include <nlohmann/json.hpp>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -29,6 +30,11 @@ public:
     // add_generation_prompt: append assistant turn opening
     std::string apply_chat_template(
         const std::vector<std::pair<std::string, std::string>>& messages,
+        bool add_generation_prompt = true,
+        bool enable_thinking = false) const;
+    std::string apply_chat_template(
+        const nlohmann::ordered_json& messages,
+        const nlohmann::ordered_json& tools,
         bool add_generation_prompt = true,
         bool enable_thinking = false) const;
 
