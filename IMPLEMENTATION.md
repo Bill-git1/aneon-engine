@@ -491,8 +491,9 @@ sustained paging limit. Raw evidence:
 Checkpoint copying itself costs CPU and memory, but this 8K run kept over
 3 GB minimum headroom. The 2K test used `ANE_KV_CACHE_TOKENS=4096` to leave
 room for continuation.
-The model still has an 8192-token hard maximum, so 16K–32K context needs
-separate position, KV-capacity and memory validation. The cache has been
+At the Phase 3 commit the model still had an 8192-token hard maximum, so
+16K–32K context needed separate position, KV-capacity and memory validation.
+The cache had been
 validated for exact prefixes and two-turn chats, not arbitrary edits to a
 long conversation or concurrent sessions.
 
@@ -510,3 +511,127 @@ emit deltas during decoding and a final usage chunk; cancellation should
 remove queued work or stop active decoding and invalidate its partial state.
 Tool calls require a tested message serializer and structured response parser.
 OpenClaw configuration remains unchanged pending API and correctness tests.
+
+## Phase 4 native HTTP and extended context (2026-12-07)
+
+The Phase 3 state is preserved by Git tag `phase3-ane-prefix-cache` at
+`22752c3`; `phase2-ane-baseline` remains in place. The Qwen KV capacity can
+now be configured through `ANE_KV_CACHE_TOKENS` up to 32768. Capacity is not
+a claim of correctness at that length: only the Phase 3 8K probes have been
+validated with multiple ANE and CPU-reference prompts.
+
+The new `http` mode keeps one resident model and one inference session on
+loopback. It supports `GET /health`, `GET /v1/models`, and
+`POST /v1/chat/completions` with ordinary JSON or SSE streaming. The request
+parser applies the checkpoint's Qwen chat template to messages and tools.
+Responses include OpenAI-style usage, stop and length finish reasons, parsed
+structured tool calls, and `ane_cache` prefix statistics. The server rejects
+requests whose prompt plus requested completion exceed the configured KV
+capacity. Disconnected clients cancel prefill or decode and invalidate their
+partial state. A FIFO queue serializes requests, and `/shutdown` drains work
+and exits cleanly. `/health` reports queue depth, cache hits/misses,
+cancellations and cache evictions. Exact token-prefix matching controls
+reuse; changed system prompts, tool definitions, edited messages, shortened
+histories and unrelated conversations invalidate state. A saved chat boundary
+checkpoint covers full attention KV and DeltaNet recurrent/convolution state.
+Whole-session cache eviction occurs when reclaimable headroom is below 3.5 GB
+at a response boundary. The HTTP mode defaults to an 8192-token KV capacity;
+set `ANE_MODE=http` with the external-SSD launcher.
+
+The monitored 4096-capacity integration run passed all 25 behavior checks:
+plain and streamed output, SSE usage, stop sequences, prefix reuse and branch
+handling, structured tool calls and tool-result follow-up, a 16-tool prompt
+with memory injection, context rejection, cancellation during prefill,
+single-session queuing and graceful shutdown. Cold startup was 42.97 s; the
+121.39 s run exited with code 0. A two-turn chat reused 489 of 544 prompt
+tokens and responded in 0.71 s. Minimum reclaimable headroom was 3.36 GB,
+median steady headroom 3.84 GB, median steady ANE activity 93.71%, median
+steady GPU activity 4.11%, median responsiveness probe 2.07 ms, and median
+steady swap-out 0 MB/s. The largest sampled swap-out rate was a brief
+139.99 MB/s; swap grew 636 MB overall. Raw evidence:
+`../benchmarks/phase4-http-integration-20261207-065001.{json,log}`.
+The first run passed the behavior checks but its harness sent `/shutdown`
+twice and then terminated the process; the corrected harness rerun above
+confirmed clean server exit. That first report is retained at
+`../benchmarks/phase4-http-integration-20261207-064656.{json,log}`.
+
+The native 12K sweep used two seeded exact-value prompts with needles at
+different positions. Both retrieved all three values; prefill was 44.37 and
+42.91 tokens/s, generation 7.67 and 7.89 tokens/s. The 596.7 s monitored
+run exited cleanly with 3.20 GB minimum headroom and zero steady swap-out:
+`../benchmarks/qwen35-4b-20261207-055955.json` and its
+`-phase4-quality.json` report. Two passing probes do not establish general
+12K reliability.
+
+The 16K sweep was mixed. A 15898-token prompt with seed 301 requested
+K0019/K0456/K0826; the first two values were exact, but the third came from
+the immediately adjacent K0827 row. A second 15892-token prompt with seed
+302 retrieved all three values. The monitored 1024.64 s run exited cleanly,
+with 2.40 GB minimum headroom (one sample), 4.48 GB steady headroom and zero
+steady swap-out. Prefill was 35.35/30.33 tokens/s and generation
+7.36/6.73 tokens/s. Raw evidence:
+`../benchmarks/qwen35-4b-20261207-061641.json` and its
+`-phase4-quality.json` report. The CPU-only llama.cpp Q8_0 reference,
+using the exact same rendered template and 15898 prompt tokens, returned
+the same adjacent-row error at 55.61 tokens/s prefill:
+`../benchmarks/phase4-reference-16000-early-exact-template.log`. This
+isolates this failure from an ANE-only KV or batching fault, but does not
+prove all 16K behavior is correct. The 16K length is **not validated**;
+24K/32K retrieval testing is deferred pending stronger long-context probes.
+The generated prompts and manifest are in
+`../benchmarks/phase4-context-prompts/`.
+
+An optional OpenClaw provider and separate agent are prepared in
+`openclaw/ane-local.patch.json5`. An isolated external-SSD OpenClaw config
+accepted the patch; the active OpenClaw config and default agents remain
+unchanged. OpenClaw 2026.12.3 runs under Homebrew `node@24`; the default
+Homebrew Node 25 executable is currently missing `libsimdjson.33.dylib`.
+OpenClaw's unrestricted agent fixed prompt and tools were estimated at 10765
+tokens before chat history and failed its 8192-token precheck. The optional
+agent therefore disables skills and allows only `read`, `exec`,
+`memory_search` and `memory_get` under the per-agent `coding` tool profile.
+The prepared provider advertises 6144 tokens, matching the monitored
+two-turn result below. This leaves limited room for large histories and is
+an experimental agent configuration, not a replacement for the default.
+
+An isolated real OpenClaw agent made a single 8192-capacity `PING` turn with
+4052 input tokens in 53.85 s. The monitored 114.06 s run exited cleanly,
+with 3.52 GB minimum headroom, no swap growth and 94.86% peak ANE activity:
+`../benchmarks/phase4-openclaw-agent-20261207-070118.{json,log}`.
+A separate single-turn agent used the model's structured `read` tool to read
+an external-SSD file containing `CODE=ANE0427`; OpenClaw's transcript
+records the assistant tool call, tool result and final `ANE0427` answer.
+That 8192-capacity monitored run exited cleanly with 3.68 GB minimum
+headroom, 1.71 GB swap growth, median steady swap-out zero and a 1.99 ms
+median responsiveness probe. Evidence:
+`../benchmarks/phase4-openclaw-agent-20261207-071243.{json,log}` and
+`../benchmarks/phase4-openclaw-agent-20261207-071243-tool-trace.json`.
+
+Two-turn OpenClaw runs with the original three-sample paging trigger stopped
+during the second turn. A revised monitor requires eight consecutive samples
+over 64 MB/s (approximately 15 seconds) while retaining the 1.5 GB critical
+headroom and 1-second desktop-probe stops. At 6144 capacity, a `PING` turn
+followed by a real `read` tool turn completed in 198.31 s, exited cleanly,
+held at least 3.68 GB reclaimable headroom and grew swap by 1.87 GB.
+Median steady swap-out was zero, median GPU activity 4.07%, and median
+responsiveness probe 1.96 ms. OpenClaw compacted the session before the
+second turn, so this proves functional multi-turn serving and tool execution,
+not cross-turn prefix-cache reuse. Evidence:
+`../benchmarks/phase4-openclaw-agent-20261207-071617.{json,log}`.
+The compaction, tool call and tool result are retained in its
+`-tool-trace.json` report.
+The same two-turn task at 8192 capacity also completed under the revised
+monitor, but minimum headroom fell to 1.76 GB and swap grew 3.87 GB;
+median GPU activity was 12.84%, with 53.10% peak. OpenClaw again compacted
+before the second turn. The server reported one cache hit across three model
+requests, attributable to within-turn reuse after the tool result rather
+than preserved cross-turn history. Evidence:
+`../benchmarks/phase4-openclaw-agent-20261207-072025.{json,log}`.
+Its `-tool-trace.json` report also records compaction before the second turn.
+Neither run supports claiming sustained 8K OpenClaw agent operation with the
+approximately 3 GB headroom target. A broader tool set, longer histories
+and larger memory injections remain unverified through OpenClaw itself,
+although the HTTP integration test exercised a 16-tool memory-injected
+request. Test harnesses remove `localService` from temporary configs so
+OpenClaw cannot restart an unmonitored second model process after a safety
+stop. The active OpenClaw configuration remains untouched.
