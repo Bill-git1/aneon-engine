@@ -46,6 +46,7 @@ set(CORE_SOURCES
     core/safetensors.cpp
     core/model_loader.cpp
     core/tokenizer.cpp
+    core/http_protocol.cpp
     core/cpu_ops.cpp
     core/sampling.cpp
     core/ane_runtime.cpp
@@ -87,6 +88,9 @@ target_compile_options(ane_cpp PRIVATE
     $<$<CONFIG:Release>:-O3>
     $<$<CONFIG:RelWithDebInfo>:-O2 -g>
 )
+
+add_executable(http_protocol_test tests/http_protocol_test.cpp core/http_protocol.cpp)
+target_link_libraries(http_protocol_test PRIVATE nlohmann_json::nlohmann_json)
 
 # Default to Release if not specified
 if(NOT CMAKE_BUILD_TYPE)
