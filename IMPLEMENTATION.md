@@ -382,3 +382,49 @@ tests allocate sufficient KV slots explicitly.
 The exact 8K result is one deterministic audit case, not a complete claim of
 8K reliability. Additional needle positions, content and prompt lengths are
 still required, followed by 16K/32K checks where memory permits.
+
+## Phase 3 batched prefill and seeded 8K checks (2026-12-07)
+
+The initial W-lane sweep at 496 chat tokens confirmed exact output at widths
+1, 4, 8, 16 and 32, with prefill rates of 11.64, 25.64, 31.14, 34.52 and
+37.56 tokens/s. Raw per-run telemetry is linked from
+`../benchmarks/phase3-prefill-widths.json`. Source inspection showed that
+prefill batched the O projection and FFN but dispatched the first projection
+once per token. Commit `5c632f2` now packs the first projection into W lanes
+as well. It also corrects the output stride when consuming that projection
+in the multi-session decode path.
+
+The post-change 496-token width sweep again passed exact output at all widths.
+Prefill rates were 11.67, 38.95, 61.52, 79.40 and 97.63 tokens/s for widths
+1, 4, 8, 16 and 32. Raw evidence:
+`../benchmarks/phase3-prefill-widths-batched.json` and its linked monitor logs.
+A separate width-32 run reached 106.06 tokens/s at 496 tokens and 120.84
+tokens/s at 2040 tokens, both exact. The width-32 8K test was stopped by the
+safety monitor after three consecutive swap-out samples of 74–141 MB/s, so
+width 32 is not the long-context default. Raw stopped run:
+`../benchmarks/qwen35-4b-20261206-215855.{log,json}`.
+
+Width 16 answered the 8117-token audit exactly at 58.79 prefill tokens/s and
+9.05 generation tokens/s. It had 3.68 GB minimum reclaimable headroom,
+0 MB/s steady swap-out and 672 MB total swap growth; raw evidence:
+`../benchmarks/qwen35-4b-20261206-220145.{log,json}`. To vary value content,
+seed and needle position, `scripts/make_qwen35_context_variants.py` generated
+two further prompts of 7992 and 7989 chat tokens. Their needles were at
+K0010/K0115/K0365 and K0048/K0244/K0459, respectively. The independent
+Q8_0 CPU reference answered both exactly with matching input token IDs;
+logs: `../benchmarks/phase3-reference-{early,late}.log`. A resident width-16
+ANE session also answered both exactly at 59.27 and 60.27 prefill tokens/s.
+That 315-second two-request run exited cleanly with 4.96 GB minimum reclaimable
+headroom, no swap growth, no sustained paging, 42.14% steady ANE activity,
+3.66% steady GPU activity, 76.75% steady CPU and a 2.35 ms median process
+launch probe. Startup was 41.81 seconds; TTFT was 134.85 and 132.55 seconds
+for the two 8K prompts. Raw telemetry:
+`../benchmarks/qwen35-4b-20261206-220956.{log,json}`; prompt and expected
+value manifest: `../benchmarks/phase3-context-variants/`.
+
+The project launcher now defaults to width 16. Width 8 remains a useful
+lower-pressure setting, and the environment variable `ANE_PREFILL_BATCH`
+can select 1–32. Short-prompt width 32 remains available explicitly.
+These results validate three different roughly 8K exact-value prompts under
+the current INT8 ANE path. They do not yet establish accuracy for arbitrary
+tasks or 16K–32K context.
