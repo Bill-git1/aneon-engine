@@ -1,5 +1,6 @@
 // main.cpp — ane.cpp: Apple Neural Engine LLM inference tool
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include "generate.h"
 #include "core/model_loader.h"
 #include "core/sampling.h"
+#include "core/http_protocol.h"
 
 // ObjC autorelease pool via C runtime API
 extern "C" void* objc_autoreleasePoolPush(void);
@@ -37,12 +39,14 @@ static void print_usage(const char* prog) {
     fprintf(stderr, "  %s convert --model <path>\n", prog);
     fprintf(stderr, "  %s tokenize --model <path> --prompt <text>\n", prog);
     fprintf(stderr, "  %s serve --model <path> [options]\n", prog);
+    fprintf(stderr, "  %s http --model <path> --sessions 1 [options]\n", prog);
     fprintf(stderr, "\nSubcommands:\n");
     fprintf(stderr, "  generate    Single-shot text generation\n");
     fprintf(stderr, "  chat        Interactive multi-turn chat\n");
     fprintf(stderr, "  convert     Convert model weights from BF16 to FP16\n");
     fprintf(stderr, "  tokenize    Count chat-formatted prompt tokens without loading model weights\n");
     fprintf(stderr, "  serve       Single-process concurrent generation server\n");
+    fprintf(stderr, "  http        Local OpenAI-compatible resident HTTP server\n");
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  --model <path>    Path to target model directory (required)\n");
     fprintf(stderr, "  --draft-model <path> Path to optional draft model directory\n");
@@ -171,6 +175,22 @@ struct ServeRequest {
     bool enable_thinking = false;
     bool return_token_ids = false;
     bool cache_chat_prefix = false;
+    bool disable_cache = false;
+    bool http = false;
+    bool stream = false;
+    bool include_usage = true;
+    bool sse_started = false;
+    bool cancelled = false;
+    bool use_chat_messages = false;
+    nlohmann::ordered_json chat_messages = nlohmann::ordered_json::array();
+    nlohmann::ordered_json tools = nlohmann::ordered_json::array();
+    std::vector<std::string> stop_sequences;
+    std::string response_id;
+    std::string visible_text;
+    std::string stream_sent_text;
+    std::string finish_reason = "stop";
+    bool stop_matched = false;
+    int sampled_token_count = 0;
     SamplingParams sampling = {};
     std::unique_ptr<Qwen35Model::Session> session;
     std::vector<int> prompt_tokens;
@@ -198,7 +218,133 @@ struct ServeSessionSlot {
     std::vector<int> chat_snapshot_tokens;
 };
 
-static void finish_request(Tokenizer& tokenizer, ServeRequest& req, const char* error = nullptr) {
+static nlohmann::json openai_error(const std::string& message) {
+    return {{"error", {{"message", message}, {"type", "invalid_request_error"}}}};
+}
+
+static double reclaimable_headroom_gb() {
+    FILE* pipe = popen("/usr/bin/memory_pressure -Q", "r");
+    if (!pipe) return -1;
+    char line[256];
+    unsigned long long bytes = 0;
+    int free_percent = -1;
+    while (fgets(line, sizeof(line), pipe)) {
+        unsigned long long found_bytes = 0;
+        int found_percent = -1;
+        if (sscanf(line, "The system has %llu", &found_bytes) == 1)
+            bytes = found_bytes;
+        if (sscanf(line, "System-wide memory free percentage: %d%%", &found_percent) == 1)
+            free_percent = found_percent;
+    }
+    pclose(pipe);
+    if (bytes == 0 || free_percent < 0) return -1;
+    return (double)bytes * free_percent / 100.0 / (1024.0 * 1024.0 * 1024.0);
+}
+
+static nlohmann::json chat_chunk(const ServeRequest& req,
+                                 const nlohmann::json& delta,
+                                 const nlohmann::json& finish_reason = nullptr) {
+    return {{"id", req.response_id}, {"object", "chat.completion.chunk"},
+            {"created", std::time(nullptr)}, {"model", "qwen3.5-4b-ane"},
+            {"choices", nlohmann::json::array({{{"index", 0}, {"delta", delta},
+                                                {"finish_reason", finish_reason}}})}};
+}
+
+static bool flush_stream_text(ServeRequest& req, bool final) {
+    if (!req.http || !req.stream || !req.sse_started ||
+        (!req.tools.empty() && !final)) return true;
+    size_t safe_length = req.visible_text.size();
+    if (!final) {
+        size_t reserve = 0;
+        for (const auto& stop : req.stop_sequences) {
+            if (!stop.empty()) reserve = std::max(reserve, stop.size() - 1);
+        }
+        safe_length = safe_length > reserve ? safe_length - reserve : 0;
+    }
+    std::string safe = req.visible_text.substr(0, safe_length);
+    // Incomplete UTF-8 token pieces can temporarily decode as replacement
+    // characters. Wait until the accumulated decode becomes stable.
+    if (safe.find("\xef\xbf\xbd") != std::string::npos ||
+        safe.rfind(req.stream_sent_text, 0) != 0) return true;
+    std::string delta = safe.substr(req.stream_sent_text.size());
+    if (delta.empty()) return true;
+    if (!write_sse_data(req.client_fd, chat_chunk(req, {{"content", delta}}))) return false;
+    req.stream_sent_text = std::move(safe);
+    return true;
+}
+
+static void finish_request(Tokenizer& tokenizer, ServeRequest& req,
+                           const char* error = nullptr, int http_status = 500) {
+    if (req.http) {
+        if (!req.cancelled) {
+            if (error) {
+                if (req.sse_started) {
+                    write_sse_data(req.client_fd, openai_error(error));
+                    write_sse_done(req.client_fd);
+                } else {
+                    write_http_json(req.client_fd, http_status, openai_error(error));
+                }
+            } else {
+                ParsedToolCalls parsed;
+                if (!req.tools.empty()) {
+                    parsed = parse_qwen_tool_calls(req.visible_text, req.response_id);
+                    for (const auto& call : parsed.calls) {
+                        bool allowed = false;
+                        for (const auto& tool : req.tools) {
+                            if (tool.contains("function") && tool["function"].is_object() &&
+                                tool["function"].value("name", "") ==
+                                    call["function"].value("name", "")) allowed = true;
+                        }
+                        if (!allowed) { parsed.calls = nlohmann::json::array(); break; }
+                    }
+                }
+                if (!parsed.calls.empty()) req.finish_reason = "tool_calls";
+                nlohmann::json usage = {{"prompt_tokens", req.prompt_token_count},
+                                        {"completion_tokens", req.sampled_token_count},
+                                        {"total_tokens", req.prompt_token_count + req.sampled_token_count}};
+                nlohmann::json cache = {{"reused_prompt_tokens", req.reused_prompt_tokens},
+                                        {"prefill_tokens", req.prefill_tokens}};
+                if (req.stream) {
+                    if (req.sse_started) {
+                        if (parsed.calls.empty()) flush_stream_text(req, true);
+                        else {
+                            if (!parsed.content.empty())
+                                write_sse_data(req.client_fd, chat_chunk(req, {{"content", parsed.content}}));
+                            nlohmann::json deltas = nlohmann::json::array();
+                            for (size_t i = 0; i < parsed.calls.size(); i++) {
+                                auto item = parsed.calls[i];
+                                item["index"] = i;
+                                deltas.push_back(std::move(item));
+                            }
+                            write_sse_data(req.client_fd, chat_chunk(req, {{"tool_calls", deltas}}));
+                        }
+                        auto last = chat_chunk(req, nlohmann::json::object(), req.finish_reason);
+                        last["ane_cache"] = cache;
+                        if (req.include_usage) last["usage"] = usage;
+                        write_sse_data(req.client_fd, last);
+                        write_sse_done(req.client_fd);
+                    }
+                } else {
+                    nlohmann::json message = {{"role", "assistant"},
+                        {"content", parsed.calls.empty() ? nlohmann::json(req.visible_text)
+                                                         : parsed.content.empty()
+                                                             ? nlohmann::json(nullptr)
+                                                             : nlohmann::json(parsed.content)}};
+                    if (!parsed.calls.empty()) message["tool_calls"] = parsed.calls;
+                    nlohmann::json response = {
+                        {"id", req.response_id}, {"object", "chat.completion"},
+                        {"created", std::time(nullptr)}, {"model", "qwen3.5-4b-ane"},
+                        {"choices", nlohmann::json::array({{{"index", 0},
+                            {"message", message}, {"finish_reason", req.finish_reason}}})},
+                        {"usage", usage}, {"ane_cache", cache}};
+                    write_http_json(req.client_fd, 200, response);
+                }
+            }
+        }
+        close(req.client_fd);
+        req.client_fd = -1;
+        return;
+    }
     nlohmann::json out;
     out["id"] = req.id;
     out["ok"] = (error == nullptr);
@@ -224,13 +370,184 @@ static void finish_request(Tokenizer& tokenizer, ServeRequest& req, const char* 
     req.client_fd = -1;
 }
 
-static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args) {
+static bool parse_http_chat(const nlohmann::ordered_json& input,
+                            ServeRequest& req, std::string& error) {
+    if (!input.is_object() || !input.contains("messages") ||
+        !input["messages"].is_array() || input["messages"].empty()) {
+        error = "messages must be a nonempty array";
+        return false;
+    }
+    if (input.contains("model") &&
+        (!input["model"].is_string() || input["model"] != "qwen3.5-4b-ane")) {
+        error = "unknown model";
+        return false;
+    }
+    if (input.contains("n") && input["n"] != 1) {
+        error = "only n=1 is supported";
+        return false;
+    }
+    req.chat_messages = input["messages"];
+    for (size_t i = 0; i < req.chat_messages.size(); i++) {
+        auto& message = req.chat_messages[i];
+        if (!message.is_object() || !message.contains("role") ||
+            !message["role"].is_string()) {
+            error = "each message needs a role";
+            return false;
+        }
+        std::string role = message["role"].get<std::string>();
+        if (role != "system" && role != "user" && role != "assistant" && role != "tool") {
+            error = "unsupported message role";
+            return false;
+        }
+        if (role == "system" && i != 0) {
+            error = "system message must be first";
+            return false;
+        }
+        if (!message.contains("content") || message["content"].is_null())
+            message["content"] = "";
+        if (message["content"].is_array()) {
+            for (const auto& part : message["content"]) {
+                if (!part.is_object() || !part.contains("text") ||
+                    !part["text"].is_string()) {
+                    error = "only text message parts are supported";
+                    return false;
+                }
+            }
+        } else if (!message["content"].is_string()) {
+            error = "message content must be text";
+            return false;
+        }
+        if (message.contains("tool_calls")) {
+            if (role != "assistant" || !message["tool_calls"].is_array()) {
+                error = "tool_calls must be on an assistant message";
+                return false;
+            }
+            for (auto& call : message["tool_calls"]) {
+                if (!call.is_object() || !call.contains("function") ||
+                    !call["function"].is_object() ||
+                    !call["function"].contains("name") ||
+                    !call["function"]["name"].is_string()) {
+                    error = "invalid tool call";
+                    return false;
+                }
+                auto& function = call["function"];
+                if (function.contains("arguments") && function["arguments"].is_string()) {
+                    auto parsed = nlohmann::ordered_json::parse(
+                        function["arguments"].get<std::string>(), nullptr, false);
+                    if (parsed.is_discarded() || !parsed.is_object()) {
+                        error = "tool call arguments must be a JSON object";
+                        return false;
+                    }
+                    function["arguments"] = std::move(parsed);
+                }
+            }
+        }
+    }
+    req.tools = nlohmann::ordered_json::array();
+    if (input.contains("tools")) {
+        if (!input["tools"].is_array()) {
+            error = "tools must be an array";
+            return false;
+        }
+        req.tools = input["tools"];
+        for (const auto& tool : req.tools) {
+            if (!tool.is_object() || tool.value("type", "") != "function" ||
+                !tool.contains("function") || !tool["function"].is_object() ||
+                !tool["function"].contains("name") ||
+                !tool["function"]["name"].is_string()) {
+                error = "invalid function tool definition";
+                return false;
+            }
+        }
+    }
+    if (input.contains("tool_choice")) {
+        const auto& choice = input["tool_choice"];
+        if (choice == "none") req.tools = nlohmann::ordered_json::array();
+        else if (choice == "auto" || choice == "required") { /* template decides */ }
+        else if (choice.is_object() && choice.contains("function") &&
+                 choice["function"].is_object() &&
+                 choice["function"].contains("name") &&
+                 choice["function"]["name"].is_string()) {
+            std::string name = choice["function"]["name"].get<std::string>();
+            nlohmann::ordered_json selected = nlohmann::ordered_json::array();
+            for (const auto& tool : req.tools)
+                if (tool["function"]["name"] == name) selected.push_back(tool);
+            if (selected.empty()) {
+                error = "selected tool is not defined";
+                return false;
+            }
+            req.tools = std::move(selected);
+        } else {
+            error = "unsupported tool_choice";
+            return false;
+        }
+    }
+    if (input.contains("stop") && !input["stop"].is_null()) {
+        if (input["stop"].is_string()) {
+            req.stop_sequences.push_back(input["stop"].get<std::string>());
+        } else if (input["stop"].is_array()) {
+            for (const auto& stop : input["stop"]) {
+                if (!stop.is_string()) { error = "stop must contain strings"; return false; }
+                req.stop_sequences.push_back(stop.get<std::string>());
+            }
+        } else {
+            error = "stop must be a string or array";
+            return false;
+        }
+        if (req.stop_sequences.size() > 16 ||
+            std::any_of(req.stop_sequences.begin(), req.stop_sequences.end(),
+                        [](const std::string& value) { return value.empty() || value.size() > 256; })) {
+            error = "invalid stop sequence";
+            return false;
+        }
+    }
+    req.max_tokens = input.value("max_completion_tokens", input.value("max_tokens", 128));
+    if (req.max_tokens < 1 || req.max_tokens > 32768) {
+        error = "max_tokens must be between 1 and 32768";
+        return false;
+    }
+    req.stream = input.value("stream", false);
+    req.include_usage = true;
+    if (input.contains("stream_options") && input["stream_options"].is_object())
+        req.include_usage = input["stream_options"].value("include_usage", true);
+    req.enable_thinking = input.value("enable_thinking", false);
+    req.cache_chat_prefix = input.value("cache_chat_prefix", true);
+    if (input.contains("cache_control")) {
+        if (!input["cache_control"].is_string() ||
+            input["cache_control"] != "no_store") {
+            error = "cache_control must be no_store";
+            return false;
+        }
+        req.disable_cache = true;
+        req.cache_chat_prefix = false;
+    }
+    req.sampling.temperature = input.value("temperature", 0.7f);
+    req.sampling.top_p = input.value("top_p", 1.0f);
+    req.sampling.top_k = input.value("top_k", 0);
+    req.sampling.presence_penalty = input.value("presence_penalty", 0.0f);
+    req.sampling.frequency_penalty = input.value("frequency_penalty", 0.0f);
+    req.sampling.repetition_penalty = input.value("repeat_penalty", 1.0f);
+    if (req.sampling.temperature < 0 || req.sampling.temperature > 2 ||
+        req.sampling.top_p <= 0 || req.sampling.top_p > 1) {
+        error = "invalid sampling parameters";
+        return false;
+    }
+    req.use_chat_messages = true;
+    return true;
+}
+
+static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
+                     const Args& args, bool http_mode = false) {
     if (args.sessions < 1) {
         fprintf(stderr, "Error: --sessions must be >= 1\n");
         return 1;
     }
     if (args.port <= 0) {
         fprintf(stderr, "Error: --port must be > 0\n");
+        return 1;
+    }
+    if (http_mode && args.sessions != 1) {
+        fprintf(stderr, "Error: HTTP mode currently requires --sessions 1\n");
         return 1;
     }
 
@@ -242,6 +559,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     std::vector<std::unique_ptr<ServeRequest>> pending;
     std::vector<std::unique_ptr<ServeRequest>> active;
     std::vector<ServeSessionSlot> available_sessions;
+    std::atomic<uint64_t> cache_evictions{0};
     for (int i = 0; i < args.sessions; i++) {
         auto session = model.create_session();
         if (!session) {
@@ -275,10 +593,33 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
         return 1;
     }
 
-    fprintf(stderr, "ane.cpp serve listening on 127.0.0.1:%d with %d sessions\n", args.port, args.sessions);
+    fprintf(stderr, "ane.cpp %s listening on 127.0.0.1:%d with %d sessions\n",
+            http_mode ? "http" : "serve", args.port, args.sessions);
 
     std::thread scheduler([&] {
         auto release_session = [&](ServeRequest& req) {
+            if (req.http) {
+                if (req.disable_cache) {
+                    model.reset_session(*req.session);
+                    req.processed_tokens.clear();
+                }
+                if (!req.cache_chat_prefix || req.disable_cache) {
+                    req.chat_snapshot.reset();
+                    req.chat_snapshot_tokens.clear();
+                }
+                double headroom = reclaimable_headroom_gb();
+                if ((req.chat_snapshot || !req.processed_tokens.empty()) &&
+                    (headroom < 0 || headroom < 3.5)) {
+                    auto fresh = model.create_session();
+                    if (fresh) {
+                        req.session = std::move(fresh);
+                        req.processed_tokens.clear();
+                        req.chat_snapshot.reset();
+                        req.chat_snapshot_tokens.clear();
+                        cache_evictions.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
             available_sessions.push_back(
                 {std::move(req.session), std::move(req.processed_tokens),
                  std::move(req.chat_snapshot), std::move(req.chat_snapshot_tokens)});
@@ -303,6 +644,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                 req->processed_tokens = std::move(slot.processed_tokens);
                 req->chat_snapshot = std::move(slot.chat_snapshot);
                 req->chat_snapshot_tokens = std::move(slot.chat_snapshot_tokens);
+                if (req->disable_cache) invalidate_session(*req);
                 active.push_back(std::move(req));
             }
 
@@ -319,14 +661,68 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
             std::vector<int> decode_positions;
 
             for (auto& req : batch) {
+                if (req->http && peer_disconnected(req->client_fd)) {
+                    req->cancelled = true;
+                    invalidate_session(*req);
+                    finish_request(tokenizer, *req);
+                    std::lock_guard<std::mutex> done_lock(mu);
+                    release_session(*req);
+                    continue;
+                }
                 if (!req->logits) {
-                    std::string formatted = req->use_formatted_prompt
-                        ? req->formatted_prompt
-                        : format_prompt(tokenizer, req->prompt, req->enable_thinking);
-                    req->prompt_tokens = tokenizer.encode(formatted);
+                    std::string formatted;
+                    try {
+                        formatted = req->use_chat_messages
+                            ? tokenizer.apply_chat_template(req->chat_messages, req->tools,
+                                                            true, req->enable_thinking)
+                            : req->use_formatted_prompt
+                                ? req->formatted_prompt
+                                : format_prompt(tokenizer, req->prompt, req->enable_thinking);
+                        req->prompt_tokens = tokenizer.encode(formatted);
+                    } catch (const std::exception& error) {
+                        finish_request(tokenizer, *req, error.what(), 400);
+                        std::lock_guard<std::mutex> done_lock(mu);
+                        release_session(*req);
+                        continue;
+                    }
                     req->prompt_token_count = (int)req->prompt_tokens.size();
+                    if (req->http && (req->prompt_token_count == 0 ||
+                        (int64_t)req->prompt_token_count + req->max_tokens >
+                            model.context_capacity())) {
+                        finish_request(tokenizer, *req, "request exceeds configured context capacity", 422);
+                        std::lock_guard<std::mutex> done_lock(mu);
+                        release_session(*req);
+                        continue;
+                    }
+                    if (req->http && req->stream) {
+                        req->sse_started = write_sse_headers(req->client_fd) &&
+                            write_sse_data(req->client_fd,
+                                           chat_chunk(*req, {{"role", "assistant"}}));
+                        if (!req->sse_started) {
+                            req->cancelled = true;
+                            invalidate_session(*req);
+                            finish_request(tokenizer, *req);
+                            std::lock_guard<std::mutex> done_lock(mu);
+                            release_session(*req);
+                            continue;
+                        }
+                    }
                     req->sampler_vocab = std::min(model.vocab_size(), tokenizer.vocab_size());
                     Timer prefill_timer;
+                    Timer heartbeat_timer;
+                    std::function<bool()> should_cancel;
+                    if (req->http) {
+                        should_cancel = [&] {
+                            if (peer_disconnected(req->client_fd)) req->cancelled = true;
+                            if (!req->cancelled && req->stream &&
+                                heartbeat_timer.elapsed_ms() >= 10000) {
+                                if (!socket_send_all(req->client_fd, ": ping\n\n"))
+                                    req->cancelled = true;
+                                heartbeat_timer.reset();
+                            }
+                            return req->cancelled;
+                        };
+                    }
                     bool exact_prefix = !req->processed_tokens.empty() &&
                         req->processed_tokens.size() <= req->prompt_tokens.size() &&
                         std::equal(req->processed_tokens.begin(), req->processed_tokens.end(),
@@ -346,7 +742,8 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                     req->reused_prompt_tokens = (int)req->processed_tokens.size();
                     req->prefill_tokens = req->prompt_token_count - req->reused_prompt_tokens;
                     int checkpoint_len = 0;
-                    if (req->cache_chat_prefix && req->use_formatted_prompt) {
+                    if (req->cache_chat_prefix &&
+                        (req->use_formatted_prompt || req->use_chat_messages)) {
                         size_t boundary = formatted.rfind("<|im_start|>assistant\n");
                         if (boundary != std::string::npos) {
                             auto prefix_ids = tokenizer.encode(formatted.substr(0, boundary));
@@ -364,7 +761,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                                 req->prompt_tokens.begin() + req->reused_prompt_tokens,
                                 req->prompt_tokens.begin() + checkpoint_len);
                             req->logits = model.prefill(*req->session, to_checkpoint,
-                                                       req->reused_prompt_tokens);
+                                                       req->reused_prompt_tokens, should_cancel);
                         } else {
                             req->logits = req->session->logits;
                         }
@@ -383,14 +780,15 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                         if (start < req->prompt_token_count) {
                             std::vector<int> suffix(req->prompt_tokens.begin() + start,
                                                     req->prompt_tokens.end());
-                            req->logits = model.prefill(*req->session, suffix, start);
+                            req->logits = model.prefill(*req->session, suffix, start,
+                                                       should_cancel);
                         } else {
                             req->logits = req->session->logits;
                         }
                     }
                     if (!req->logits) {
                         invalidate_session(*req);
-                        finish_request(tokenizer, *req, "prefill failed");
+                        finish_request(tokenizer, *req, req->cancelled ? nullptr : "prefill failed");
                         std::lock_guard<std::mutex> done_lock(mu);
                         release_session(*req);
                         continue;
@@ -400,6 +798,15 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                     req->prompt_tps = req->prefill_tokens == 0
                         ? 0.0
                         : req->prefill_tokens / (req->prefill_ms / 1000.0);
+                }
+
+                if (req->http && peer_disconnected(req->client_fd)) {
+                    req->cancelled = true;
+                    invalidate_session(*req);
+                    finish_request(tokenizer, *req);
+                    std::lock_guard<std::mutex> done_lock(mu);
+                    release_session(*req);
+                    continue;
                 }
 
                 int limit = (req->max_tokens > 0) ? req->max_tokens : INT_MAX;
@@ -412,6 +819,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                         req->generation_timer_started = true;
                     }
                     int next_token = sample_token(req->logits, req->sampler_vocab, req->sampling, req->generated_tokens);
+                    if (req->http) req->sampled_token_count++;
                     if (is_stop_token(next_token, tokenizer)) {
                         done = true;
                     } else {
@@ -419,16 +827,42 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                             req->ttft_ms = req->request_timer.elapsed_ms();
                         }
                         req->generated_tokens.push_back(next_token);
-                        if ((int)req->generated_tokens.size() < limit) {
+                        if (req->http) {
+                            req->visible_text = tokenizer.decode(req->generated_tokens);
+                            for (const auto& stop : req->stop_sequences) {
+                                size_t at = req->visible_text.find(stop);
+                                if (at != std::string::npos) {
+                                    req->visible_text.resize(at);
+                                    req->finish_reason = "stop";
+                                    req->stop_matched = true;
+                                    req->processed_tokens.clear();
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            if (!done && !flush_stream_text(*req, false)) {
+                                req->cancelled = true;
+                                invalidate_session(*req);
+                                finish_request(tokenizer, *req);
+                                std::lock_guard<std::mutex> done_lock(mu);
+                                release_session(*req);
+                                continue;
+                            }
+                        }
+                        if (!done && (int)req->generated_tokens.size() < limit) {
                             decode_tokens.push_back(next_token);
                             decode_positions.push_back(req->prompt_token_count + (int)req->generated_tokens.size() - 1);
                         } else {
                             done = true;
+                            if (req->http && req->finish_reason != "stop") req->finish_reason = "length";
                         }
                     }
                 }
 
                 if (done) {
+                    if (req->http && !req->stop_matched &&
+                        (int)req->generated_tokens.size() >= limit)
+                        req->finish_reason = "length";
                     finish_request(tokenizer, *req);
                     std::lock_guard<std::mutex> done_lock(mu);
                     release_session(*req);
@@ -480,10 +914,84 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     });
     // Join the scheduler before destroying the model and its reusable sessions.
 
+    uint64_t http_request_id = 0;
     while (true) {
         int client_fd = accept(server_fd, nullptr, nullptr);
         if (client_fd < 0) {
             fprintf(stderr, "accept failed: %s\n", strerror(errno));
+            continue;
+        }
+
+        if (http_mode) {
+            HttpRequest http = read_http_request(client_fd);
+            if (http.error_status) {
+                write_http_json(client_fd, http.error_status, openai_error(http.error));
+                close(client_fd);
+                continue;
+            }
+            size_t query = http.path.find('?');
+            if (query != std::string::npos) http.path.resize(query);
+            if (http.method == "GET" && http.path == "/health") {
+                write_http_json(client_fd, 200,
+                    {{"status", "ok"}, {"model", "qwen3.5-4b-ane"},
+                     {"context_capacity", model.context_capacity()}, {"sessions", 1},
+                     {"cache_evictions", cache_evictions.load()}});
+                close(client_fd);
+                continue;
+            }
+            if (http.method == "GET" && http.path == "/v1/models") {
+                write_http_json(client_fd, 200,
+                    {{"object", "list"}, {"data", nlohmann::json::array({
+                        {{"id", "qwen3.5-4b-ane"}, {"object", "model"},
+                         {"created", 0}, {"owned_by", "ane.cpp"},
+                         {"context_window", model.context_capacity()}}
+                    })}});
+                close(client_fd);
+                continue;
+            }
+            if (http.method == "POST" && http.path == "/shutdown") {
+                write_http_json(client_fd, 200, {{"status", "shutting_down"}});
+                close(client_fd);
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    stopping = true;
+                }
+                cv.notify_all();
+                break;
+            }
+            if (http.method != "POST" || http.path != "/v1/chat/completions") {
+                write_http_json(client_fd, 404, openai_error("unknown endpoint"));
+                close(client_fd);
+                continue;
+            }
+            auto input = nlohmann::ordered_json::parse(http.body, nullptr, false);
+            if (input.is_discarded()) {
+                write_http_json(client_fd, 400, openai_error("invalid JSON body"));
+                close(client_fd);
+                continue;
+            }
+            auto req = std::make_unique<ServeRequest>();
+            req->http = true;
+            req->client_fd = client_fd;
+            req->response_id = "chatcmpl-ane-" + std::to_string(std::time(nullptr)) +
+                               "-" + std::to_string(++http_request_id);
+            std::string error;
+            try {
+                if (!parse_http_chat(input, *req, error)) {
+                    write_http_json(client_fd, 400, openai_error(error));
+                    close(client_fd);
+                    continue;
+                }
+            } catch (const std::exception& exception) {
+                write_http_json(client_fd, 400, openai_error(exception.what()));
+                close(client_fd);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                pending.push_back(std::move(req));
+            }
+            cv.notify_all();
             continue;
         }
 
@@ -697,8 +1205,9 @@ int main(int argc, char* argv[]) {
     bool is_convert = (strcmp(subcmd, "convert") == 0);
     bool is_tokenize = (strcmp(subcmd, "tokenize") == 0);
     bool is_serve = (strcmp(subcmd, "serve") == 0);
+    bool is_http = (strcmp(subcmd, "http") == 0);
 
-    if (!is_generate && !is_chat && !is_convert && !is_tokenize && !is_serve) {
+    if (!is_generate && !is_chat && !is_convert && !is_tokenize && !is_serve && !is_http) {
         fprintf(stderr, "Unknown subcommand: %s\n\n", subcmd);
         print_usage(argv[0]);
         objc_autoreleasePoolPop(pool);
@@ -741,7 +1250,7 @@ int main(int argc, char* argv[]) {
     LOG("=== ane.cpp: Apple Neural Engine LLM Inference ===\n");
     LOG("Model: %s\n", args.model_dir);
     if (args.draft_model_dir) LOG("Draft model: %s\n", args.draft_model_dir);
-    LOG("Mode: %s\n", is_chat ? "chat" : (is_serve ? "serve" : "generate"));
+    LOG("Mode: %s\n", is_chat ? "chat" : (is_http ? "http" : (is_serve ? "serve" : "generate")));
     LOG("Temperature: %.2f, Max tokens: %d\n", args.temperature, args.max_tokens);
     LOG("ANE compile cache: %s\n", args.ane_cache ? "enabled" : "disabled");
 
@@ -772,13 +1281,13 @@ int main(int argc, char* argv[]) {
     DraftModelContext* draft_ptr = draft_ctx.model ? &draft_ctx : nullptr;
     if (is_chat) {
         ret = cmd_chat(*model, tokenizer, draft_ptr, args);
-    } else if (is_serve) {
+    } else if (is_serve || is_http) {
         auto* qwen35 = dynamic_cast<Qwen35Model*>(model.get());
         if (!qwen35) {
             fprintf(stderr, "Error: serve currently supports Qwen3.5 models only\n");
             ret = 1;
         } else {
-            ret = cmd_serve(*qwen35, tokenizer, args);
+            ret = cmd_serve(*qwen35, tokenizer, args, is_http);
         }
     } else {
         ret = cmd_generate(*model, tokenizer, draft_ptr, args);

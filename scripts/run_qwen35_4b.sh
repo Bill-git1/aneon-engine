@@ -22,6 +22,14 @@ if [ "${ANE_MODE:-generate}" = "serve" ]; then
     --presence-penalty 0 --repeat-penalty 1 --verbose
 fi
 
+if [ "${ANE_MODE:-generate}" = "http" ]; then
+  export ANE_EXPLICIT_SESSIONS_ONLY=1
+  export ANE_KV_CACHE_TOKENS="${ANE_KV_CACHE_TOKENS:-8192}"
+  exec "$repo_dir/build/ane.cpp" http \
+    --model "$model_dir" --sessions 1 --port "${ANE_PORT:-8088}" \
+    --verbose
+fi
+
 exec "$repo_dir/build/ane.cpp" generate \
   --model "$model_dir" \
   --prompt "${1:-Reply with one sentence: What is the capital of France?}" \
