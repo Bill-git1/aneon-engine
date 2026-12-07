@@ -2,6 +2,7 @@
 """Compare Qwen3.5 ANE W-lane prefill widths with exact-answer checks."""
 
 import contextlib
+import argparse
 import io
 import json
 import os
@@ -13,11 +14,14 @@ from benchmark_qwen35_4b import run
 
 PROJECT = Path(__file__).resolve().parents[2]
 PROMPT_DIR = PROJECT / "benchmarks/context-prompts-20261206-154625"
-OUTPUT = PROJECT / "benchmarks/phase3-prefill-widths.json"
 WIDTHS = (1, 4, 8, 16, 32)
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path,
+                        default=PROJECT / "benchmarks/phase3-prefill-widths.json")
+    args = parser.parse_args()
     prompt = (PROMPT_DIR / "512.txt").read_text()
     expected = next(row for row in json.loads((PROMPT_DIR / "manifest.json").read_text())
                     if row["target_tokens"] == 512)
@@ -57,13 +61,13 @@ def main():
                "gpu_steady_pct": telemetry.get("steady_gpu_active_pct"),
                "stop_reason": telemetry.get("stop_reason")}
         results.append(row)
-        OUTPUT.write_text(json.dumps(results, indent=2) + "\n")
+        args.output.write_text(json.dumps(results, indent=2) + "\n")
         print(f"Width {width}: exact={exact} prefill={row['prefill_tps']} tok/s "
               f"headroom_min={row['headroom_min_gb']} GB stop={row['stop_reason']}",
               flush=True)
         if code != 0 or not exact:
             raise SystemExit(1)
-    print(OUTPUT, flush=True)
+    print(args.output, flush=True)
 
 
 if __name__ == "__main__":
