@@ -428,3 +428,70 @@ can select 1–32. Short-prompt width 32 remains available explicitly.
 These results validate three different roughly 8K exact-value prompts under
 the current INT8 ANE path. They do not yet establish accuracy for arbitrary
 tasks or 16K–32K context.
+
+## Phase 3 resident prefix reuse and chat checkpoints (2026-12-07)
+
+The one-session `serve` scheduler now retains the token IDs and model state
+between requests. If the entire processed history is an exact prefix of the
+next prompt, it only prefills the suffix. If the tokens differ, it resets the
+session. The state includes full-attention KV, DeltaNet recurrent and
+convolution buffers, and current logits. A failed prefill/decode invalidates
+the cache. A failed batched decode is not retried on potentially modified
+states. Responses report `reused_prompt_tokens` and `prefill_tokens`; optional
+`return_token_ids` permits exact comparisons.
+
+The 992-to-2040-token completion-style test reused 992 tokens. The incremental
+prefill took 10.91 s versus 19.78 s for full reprocessing (1.81x). The exact
+generated token IDs and all three requested values matched, and the process
+exited cleanly. Its minimum reclaimable headroom was 3.04 GB, with zero steady
+swap-out. Raw evidence: `../benchmarks/qwen35-4b-20261207-053317.{log,json}`
+and `-prefix-quality.json`; input and expected-value manifest:
+`../benchmarks/phase3-prefix-cache/`.
+
+The official Qwen3.5 chat template rewrites a completed assistant turn, so a
+subsequent chat prompt does not literally extend the previous generation
+prompt. For formatted chat requests with `cache_chat_prefix: true`, the server
+now checkpoints immediately before the final assistant header, after verifying
+that its token IDs are an exact prefix of the full prompt. The checkpoint
+copies only populated attention KV slots plus every DeltaNet recurrent and
+convolution state and the logits. On the next request, it restores this state
+when the saved token prefix matches; unrelated requests discard it. The
+checkpoint is opt-in because it uses additional memory.
+
+An actual two-turn test inserted the first generated answer into the second
+turn and compared cached execution with fresh full reprocessing. At 496
+first-turn tokens, 489 were reused; cached prefill took 0.65 s versus 4.51 s
+(6.97x). At 2040 first-turn tokens, 2033 were reused; cached prefill took
+0.88 s for the 62-token suffix versus 19.67 s for the 2095-token fresh prompt
+(22.48x). Both second-turn answers were `56` with identical generated token
+IDs to their fresh controls. An intervening unrelated request confirmed cache
+invalidation. Both monitored runs exited cleanly. The 2K run had 3.52 GB
+minimum reclaimable headroom, 3.76 GB steady headroom, zero steady swap-out,
+2.6% steady GPU activity and 85.79% steady ANE activity; swap grew 575 MB
+overall and then stabilized. Raw evidence:
+`../benchmarks/qwen35-4b-20261207-054316.{log,json}` and
+`../benchmarks/qwen35-4b-20261207-054502.{log,json}`, each with a
+`-chat-cache-quality.json` report. Request templates and manifests are in
+`../benchmarks/phase3-chat-cache/`.
+
+Checkpoint copying itself costs CPU and memory; it is not yet profiled at 8K.
+The 2K test used `ANE_KV_CACHE_TOKENS=4096` to leave room for continuation.
+The model still has an 8192-token hard maximum, so 16K–32K context needs
+separate position, KV-capacity and memory validation. The cache has been
+validated for exact prefixes and two-turn chats, not arbitrary edits to a
+long conversation or concurrent sessions.
+
+### API serving preparation
+
+The current `serve` mode is a loopback newline-delimited JSON socket. It
+keeps one model resident and reports token counts and timing, but it is not
+HTTP, cannot stream individual tokens to clients, and does not implement
+request cancellation or structured tool-call responses. An OpenAI-compatible
+adapter should use this resident scheduler and add `/v1/models` and
+`/v1/chat/completions`, map chat messages through the checkpoint-aware Qwen
+template, enforce the 8192-token model limit before queueing, and report
+`prompt_tokens`, `completion_tokens` and `total_tokens`. Streaming should
+emit deltas during decoding and a final usage chunk; cancellation should
+remove queued work or stop active decoding and invalidate its partial state.
+Tool calls require a tested message serializer and structured response parser.
+OpenClaw configuration remains unchanged pending API and correctness tests.
