@@ -170,10 +170,13 @@ struct ServeRequest {
     int max_tokens = 0;
     bool enable_thinking = false;
     bool return_token_ids = false;
+    bool cache_chat_prefix = false;
     SamplingParams sampling = {};
     std::unique_ptr<Qwen35Model::Session> session;
     std::vector<int> prompt_tokens;
     std::vector<int> processed_tokens;
+    std::unique_ptr<Qwen35Model::StateSnapshot> chat_snapshot;
+    std::vector<int> chat_snapshot_tokens;
     std::vector<int> generated_tokens;
     float* logits = nullptr;
     int sampler_vocab = 0;
@@ -191,6 +194,8 @@ struct ServeRequest {
 struct ServeSessionSlot {
     std::unique_ptr<Qwen35Model::Session> session;
     std::vector<int> processed_tokens;
+    std::unique_ptr<Qwen35Model::StateSnapshot> chat_snapshot;
+    std::vector<int> chat_snapshot_tokens;
 };
 
 static void finish_request(Tokenizer& tokenizer, ServeRequest& req, const char* error = nullptr) {
@@ -275,11 +280,14 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     std::thread scheduler([&] {
         auto release_session = [&](ServeRequest& req) {
             available_sessions.push_back(
-                {std::move(req.session), std::move(req.processed_tokens)});
+                {std::move(req.session), std::move(req.processed_tokens),
+                 std::move(req.chat_snapshot), std::move(req.chat_snapshot_tokens)});
         };
         auto invalidate_session = [&](ServeRequest& req) {
             model.reset_session(*req.session);
             req.processed_tokens.clear();
+            req.chat_snapshot.reset();
+            req.chat_snapshot_tokens.clear();
         };
         while (true) {
             std::unique_lock<std::mutex> lock(mu);
@@ -293,6 +301,8 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                 available_sessions.pop_back();
                 req->session = std::move(slot.session);
                 req->processed_tokens = std::move(slot.processed_tokens);
+                req->chat_snapshot = std::move(slot.chat_snapshot);
+                req->chat_snapshot_tokens = std::move(slot.chat_snapshot_tokens);
                 active.push_back(std::move(req));
             }
 
@@ -321,16 +331,62 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                         req->processed_tokens.size() <= req->prompt_tokens.size() &&
                         std::equal(req->processed_tokens.begin(), req->processed_tokens.end(),
                                    req->prompt_tokens.begin());
-                    if (!exact_prefix) invalidate_session(*req);
+                    if (!exact_prefix) {
+                        bool saved_prefix = req->cache_chat_prefix && req->chat_snapshot &&
+                            !req->chat_snapshot_tokens.empty() &&
+                            req->chat_snapshot_tokens.size() <= req->prompt_tokens.size() &&
+                            std::equal(req->chat_snapshot_tokens.begin(),
+                                       req->chat_snapshot_tokens.end(), req->prompt_tokens.begin());
+                        if (saved_prefix && model.restore_state(*req->session, *req->chat_snapshot)) {
+                            req->processed_tokens = req->chat_snapshot_tokens;
+                        } else {
+                            invalidate_session(*req);
+                        }
+                    }
                     req->reused_prompt_tokens = (int)req->processed_tokens.size();
                     req->prefill_tokens = req->prompt_token_count - req->reused_prompt_tokens;
-                    if (req->prefill_tokens == 0) {
-                        req->logits = req->session->logits;
-                    } else {
-                        std::vector<int> suffix(req->prompt_tokens.begin() + req->reused_prompt_tokens,
-                                                req->prompt_tokens.end());
-                        req->logits = model.prefill(*req->session, suffix,
-                                                   req->reused_prompt_tokens);
+                    int checkpoint_len = 0;
+                    if (req->cache_chat_prefix && req->use_formatted_prompt) {
+                        size_t boundary = formatted.rfind("<|im_start|>assistant\n");
+                        if (boundary != std::string::npos) {
+                            auto prefix_ids = tokenizer.encode(formatted.substr(0, boundary));
+                            if (prefix_ids.size() <= req->prompt_tokens.size() &&
+                                std::equal(prefix_ids.begin(), prefix_ids.end(),
+                                           req->prompt_tokens.begin())) {
+                                checkpoint_len = (int)prefix_ids.size();
+                            }
+                        }
+                    }
+                    if (checkpoint_len >= req->reused_prompt_tokens &&
+                        checkpoint_len < req->prompt_token_count && checkpoint_len > 0) {
+                        if (checkpoint_len > req->reused_prompt_tokens) {
+                            std::vector<int> to_checkpoint(
+                                req->prompt_tokens.begin() + req->reused_prompt_tokens,
+                                req->prompt_tokens.begin() + checkpoint_len);
+                            req->logits = model.prefill(*req->session, to_checkpoint,
+                                                       req->reused_prompt_tokens);
+                        } else {
+                            req->logits = req->session->logits;
+                        }
+                        if (req->logits) {
+                            if (!req->chat_snapshot)
+                                req->chat_snapshot = std::make_unique<Qwen35Model::StateSnapshot>();
+                            model.save_state(*req->session, *req->chat_snapshot);
+                            req->chat_snapshot_tokens.assign(req->prompt_tokens.begin(),
+                                                             req->prompt_tokens.begin() + checkpoint_len);
+                        }
+                    }
+                    if (req->logits || checkpoint_len == 0 ||
+                        checkpoint_len < req->reused_prompt_tokens ||
+                        checkpoint_len == req->prompt_token_count) {
+                        int start = req->logits ? checkpoint_len : req->reused_prompt_tokens;
+                        if (start < req->prompt_token_count) {
+                            std::vector<int> suffix(req->prompt_tokens.begin() + start,
+                                                    req->prompt_tokens.end());
+                            req->logits = model.prefill(*req->session, suffix, start);
+                        } else {
+                            req->logits = req->session->logits;
+                        }
                     }
                     if (!req->logits) {
                         invalidate_session(*req);
@@ -467,6 +523,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
         req->max_tokens = in.value("max_tokens", args.max_tokens);
         req->enable_thinking = in.value("enable_thinking", args.enable_thinking);
         req->return_token_ids = in.value("return_token_ids", false);
+        req->cache_chat_prefix = in.value("cache_chat_prefix", false);
         req->sampling.temperature = in.value("temp", args.temperature);
         req->sampling.repetition_penalty = in.value("repeat_penalty", args.repetition_penalty);
         req->sampling.presence_penalty = in.value("presence_penalty", args.presence_penalty);

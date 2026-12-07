@@ -327,6 +327,78 @@ void Qwen35Model::reset_session(Session& session) const {
     memset(session.logits, 0, vocab_size_ * sizeof(float));
 }
 
+void Qwen35Model::save_state(const Session& session, StateSnapshot& snapshot) const {
+    snapshot.delta_ssm_state.resize(num_layers_);
+    snapshot.delta_conv_state.resize(num_layers_);
+    snapshot.delta_conv_pos = session.delta_conv_pos;
+    snapshot.kv_k_cache.resize(num_layers_);
+    snapshot.kv_v_cache.resize(num_layers_);
+    snapshot.kv_len = session.kv_len;
+    snapshot.kv_start = session.kv_start;
+    snapshot.logits.assign(session.logits, session.logits + vocab_size_);
+    const size_t kv_stride = (size_t)num_kv_heads_ * head_dim_;
+    const size_t ssm_size = (size_t)lin_num_val_heads_ * lin_key_dim_ * lin_val_dim_;
+    const size_t conv_size = (size_t)lin_qkv_dim_ * (conv_kernel_ - 1);
+    for (int L = 0; L < num_layers_; L++) {
+        if (layer_types_[L] == LayerType::FullAttention) {
+            // Copy only populated slots. At the current context limit no ring
+            // wrap occurs, but preserve slot coordinates for future capacity changes.
+            size_t slots = session.kv_start[L] == 0
+                ? (size_t)session.kv_len[L] : (size_t)kv_cache_capacity_;
+            snapshot.kv_k_cache[L].assign(session.kv_k_cache[L],
+                                           session.kv_k_cache[L] + slots * kv_stride);
+            snapshot.kv_v_cache[L].assign(session.kv_v_cache[L],
+                                           session.kv_v_cache[L] + slots * kv_stride);
+        } else {
+            snapshot.delta_ssm_state[L].assign(session.delta_ssm_state[L],
+                                                session.delta_ssm_state[L] + ssm_size);
+            snapshot.delta_conv_state[L].assign(session.delta_conv_state[L],
+                                                 session.delta_conv_state[L] + conv_size);
+        }
+    }
+}
+
+bool Qwen35Model::restore_state(Session& session, const StateSnapshot& snapshot) const {
+    if (snapshot.kv_len.size() != (size_t)num_layers_ ||
+        snapshot.kv_start.size() != (size_t)num_layers_ ||
+        snapshot.delta_conv_pos.size() != (size_t)num_layers_ ||
+        snapshot.kv_k_cache.size() != (size_t)num_layers_ ||
+        snapshot.kv_v_cache.size() != (size_t)num_layers_ ||
+        snapshot.delta_ssm_state.size() != (size_t)num_layers_ ||
+        snapshot.delta_conv_state.size() != (size_t)num_layers_ ||
+        snapshot.logits.size() != (size_t)vocab_size_) return false;
+    const size_t kv_stride = (size_t)num_kv_heads_ * head_dim_;
+    const size_t ssm_size = (size_t)lin_num_val_heads_ * lin_key_dim_ * lin_val_dim_;
+    const size_t conv_size = (size_t)lin_qkv_dim_ * (conv_kernel_ - 1);
+    for (int L = 0; L < num_layers_; L++) {
+        if (layer_types_[L] == LayerType::FullAttention) {
+            if (snapshot.kv_len[L] < 0 || snapshot.kv_len[L] > kv_cache_capacity_ ||
+                snapshot.kv_start[L] < 0 || snapshot.kv_start[L] >= kv_cache_capacity_ ||
+                snapshot.kv_k_cache[L].size() != snapshot.kv_v_cache[L].size() ||
+                snapshot.kv_k_cache[L].size() !=
+                    (snapshot.kv_start[L] == 0 ? (size_t)snapshot.kv_len[L]
+                                               : (size_t)kv_cache_capacity_) * kv_stride) return false;
+        } else if (snapshot.delta_ssm_state[L].size() != ssm_size ||
+                   snapshot.delta_conv_state[L].size() != conv_size) return false;
+    }
+    for (int L = 0; L < num_layers_; L++) {
+        if (layer_types_[L] == LayerType::FullAttention) {
+            memcpy(session.kv_k_cache[L], snapshot.kv_k_cache[L].data(),
+                   snapshot.kv_k_cache[L].size() * sizeof(float));
+            memcpy(session.kv_v_cache[L], snapshot.kv_v_cache[L].data(),
+                   snapshot.kv_v_cache[L].size() * sizeof(float));
+            session.kv_len[L] = snapshot.kv_len[L];
+            session.kv_start[L] = snapshot.kv_start[L];
+        } else {
+            memcpy(session.delta_ssm_state[L], snapshot.delta_ssm_state[L].data(), ssm_size * sizeof(float));
+            memcpy(session.delta_conv_state[L], snapshot.delta_conv_state[L].data(), conv_size * sizeof(float));
+            session.delta_conv_pos[L] = snapshot.delta_conv_pos[L];
+        }
+    }
+    memcpy(session.logits, snapshot.logits.data(), vocab_size_ * sizeof(float));
+    return true;
+}
+
 void Qwen35Model::reset() {
     if (default_session_) {
         reset_session(*default_session_);

@@ -143,6 +143,17 @@ public:
         ~Session();
     };
 
+    struct StateSnapshot {
+        std::vector<std::vector<float>> delta_ssm_state;
+        std::vector<std::vector<float>> delta_conv_state;
+        std::vector<int> delta_conv_pos;
+        std::vector<std::vector<float>> kv_k_cache;
+        std::vector<std::vector<float>> kv_v_cache;
+        std::vector<int> kv_len;
+        std::vector<int> kv_start;
+        std::vector<float> logits;
+    };
+
     ~Qwen35Model() override;
     bool load(const std::string& model_dir) override;
     float* forward(int token_id, int pos) override;
@@ -152,6 +163,8 @@ public:
     float* prefill(Session& session, const std::vector<int>& token_ids, int start_pos = 0);
     std::unique_ptr<Session> create_session() const;
     void reset_session(Session& session) const;
+    void save_state(const Session& session, StateSnapshot& snapshot) const;
+    bool restore_state(Session& session, const StateSnapshot& snapshot) const;
     void reset() override;
     int vocab_size() const override { return vocab_size_; }
 
