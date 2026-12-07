@@ -474,8 +474,23 @@ overall and then stabilized. Raw evidence:
 `-chat-cache-quality.json` report. Request templates and manifests are in
 `../benchmarks/phase3-chat-cache/`.
 
-Checkpoint copying itself costs CPU and memory; it is not yet profiled at 8K.
-The 2K test used `ANE_KV_CACHE_TOKENS=4096` to leave room for continuation.
+The same actual-chat control was then run with the previously CPU-validated
+7992-token needle prompt and `ANE_KV_CACHE_TOKENS=8192`. The first turn
+retrieved all three exact values. The second turn reused 7985 tokens and
+prefilled its 54-token suffix in 2.16 s; the 8039-token fresh control took
+139.45 s, a 64.70x prefill reduction. Both returned `56` with identical token
+IDs. The 332-second monitored run exited cleanly with 3.36 GB minimum and
+5.76 GB steady reclaimable headroom, zero steady swap-out, 39.14% steady ANE
+activity, 16.36% steady GPU activity, and 2.49 ms median responsiveness
+probe. Swap grew 1.89 GB overall while the monitor remained below its
+sustained paging limit. Raw evidence:
+`../benchmarks/qwen35-4b-20261207-054818.{log,json}` and its
+`-chat-cache-quality.json` report; requests and manifest are in
+`../benchmarks/phase3-chat-cache/7992/`.
+
+Checkpoint copying itself costs CPU and memory, but this 8K run kept over
+3 GB minimum headroom. The 2K test used `ANE_KV_CACHE_TOKENS=4096` to leave
+room for continuation.
 The model still has an 8192-token hard maximum, so 16K–32K context needs
 separate position, KV-capacity and memory validation. The cache has been
 validated for exact prefixes and two-turn chats, not arbitrary edits to a
