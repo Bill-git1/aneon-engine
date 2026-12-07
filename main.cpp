@@ -1,4 +1,5 @@
 // main.cpp — ane.cpp: Apple Neural Engine LLM inference tool
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -164,21 +165,32 @@ struct ServeRequest {
     int client_fd = -1;
     int id = 0;
     std::string prompt;
+    std::string formatted_prompt;
+    bool use_formatted_prompt = false;
     int max_tokens = 0;
     bool enable_thinking = false;
+    bool return_token_ids = false;
     SamplingParams sampling = {};
     std::unique_ptr<Qwen35Model::Session> session;
     std::vector<int> prompt_tokens;
+    std::vector<int> processed_tokens;
     std::vector<int> generated_tokens;
     float* logits = nullptr;
     int sampler_vocab = 0;
     int prompt_token_count = 0;
+    int reused_prompt_tokens = 0;
+    int prefill_tokens = 0;
     double prompt_tps = 0.0;
     double prefill_ms = 0.0;
     double ttft_ms = 0.0;
     Timer request_timer;
     Timer generation_timer;
     bool generation_timer_started = false;
+};
+
+struct ServeSessionSlot {
+    std::unique_ptr<Qwen35Model::Session> session;
+    std::vector<int> processed_tokens;
 };
 
 static void finish_request(Tokenizer& tokenizer, ServeRequest& req, const char* error = nullptr) {
@@ -190,6 +202,9 @@ static void finish_request(Tokenizer& tokenizer, ServeRequest& req, const char* 
     } else {
         out["text"] = tokenizer.decode(req.generated_tokens);
         out["prompt_tokens"] = req.prompt_token_count;
+        out["reused_prompt_tokens"] = req.reused_prompt_tokens;
+        out["prefill_tokens"] = req.prefill_tokens;
+        if (req.return_token_ids) out["generated_token_ids"] = req.generated_tokens;
         out["prompt_tps"] = req.prompt_tps;
         out["prefill_ms"] = req.prefill_ms;
         out["ttft_ms"] = req.ttft_ms;
@@ -221,7 +236,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     bool stopping = false;
     std::vector<std::unique_ptr<ServeRequest>> pending;
     std::vector<std::unique_ptr<ServeRequest>> active;
-    std::vector<std::unique_ptr<Qwen35Model::Session>> available_sessions;
+    std::vector<ServeSessionSlot> available_sessions;
     for (int i = 0; i < args.sessions; i++) {
         auto session = model.create_session();
         if (!session) {
@@ -229,7 +244,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
             return 1;
         }
         model.reset_session(*session);
-        available_sessions.push_back(std::move(session));
+        available_sessions.push_back({std::move(session), {}});
     }
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -258,6 +273,14 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
     fprintf(stderr, "ane.cpp serve listening on 127.0.0.1:%d with %d sessions\n", args.port, args.sessions);
 
     std::thread scheduler([&] {
+        auto release_session = [&](ServeRequest& req) {
+            available_sessions.push_back(
+                {std::move(req.session), std::move(req.processed_tokens)});
+        };
+        auto invalidate_session = [&](ServeRequest& req) {
+            model.reset_session(*req.session);
+            req.processed_tokens.clear();
+        };
         while (true) {
             std::unique_lock<std::mutex> lock(mu);
             cv.wait(lock, [&] { return stopping || !pending.empty() || !active.empty(); });
@@ -266,9 +289,10 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
             while (!pending.empty() && !available_sessions.empty()) {
                 auto req = std::move(pending.front());
                 pending.erase(pending.begin());
-                req->session = std::move(available_sessions.back());
+                ServeSessionSlot slot = std::move(available_sessions.back());
                 available_sessions.pop_back();
-                model.reset_session(*req->session);
+                req->session = std::move(slot.session);
+                req->processed_tokens = std::move(slot.processed_tokens);
                 active.push_back(std::move(req));
             }
 
@@ -286,22 +310,40 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
 
             for (auto& req : batch) {
                 if (!req->logits) {
-                    std::string formatted = format_prompt(tokenizer, req->prompt, req->enable_thinking);
+                    std::string formatted = req->use_formatted_prompt
+                        ? req->formatted_prompt
+                        : format_prompt(tokenizer, req->prompt, req->enable_thinking);
                     req->prompt_tokens = tokenizer.encode(formatted);
                     req->prompt_token_count = (int)req->prompt_tokens.size();
                     req->sampler_vocab = std::min(model.vocab_size(), tokenizer.vocab_size());
                     Timer prefill_timer;
-                    req->logits = model.prefill(*req->session, req->prompt_tokens, 0);
+                    bool exact_prefix = !req->processed_tokens.empty() &&
+                        req->processed_tokens.size() <= req->prompt_tokens.size() &&
+                        std::equal(req->processed_tokens.begin(), req->processed_tokens.end(),
+                                   req->prompt_tokens.begin());
+                    if (!exact_prefix) invalidate_session(*req);
+                    req->reused_prompt_tokens = (int)req->processed_tokens.size();
+                    req->prefill_tokens = req->prompt_token_count - req->reused_prompt_tokens;
+                    if (req->prefill_tokens == 0) {
+                        req->logits = req->session->logits;
+                    } else {
+                        std::vector<int> suffix(req->prompt_tokens.begin() + req->reused_prompt_tokens,
+                                                req->prompt_tokens.end());
+                        req->logits = model.prefill(*req->session, suffix,
+                                                   req->reused_prompt_tokens);
+                    }
                     if (!req->logits) {
+                        invalidate_session(*req);
                         finish_request(tokenizer, *req, "prefill failed");
                         std::lock_guard<std::mutex> done_lock(mu);
-                        available_sessions.push_back(std::move(req->session));
+                        release_session(*req);
                         continue;
                     }
+                    req->processed_tokens = req->prompt_tokens;
                     req->prefill_ms = prefill_timer.elapsed_ms();
-                    req->prompt_tps = req->prompt_tokens.empty()
+                    req->prompt_tps = req->prefill_tokens == 0
                         ? 0.0
-                        : req->prompt_tokens.size() / (req->prefill_ms / 1000.0);
+                        : req->prefill_tokens / (req->prefill_ms / 1000.0);
                 }
 
                 int limit = (req->max_tokens > 0) ? req->max_tokens : INT_MAX;
@@ -333,7 +375,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                 if (done) {
                     finish_request(tokenizer, *req);
                     std::lock_guard<std::mutex> done_lock(mu);
-                    available_sessions.push_back(std::move(req->session));
+                    release_session(*req);
                 } else {
                     next_active.push_back(std::move(req));
                 }
@@ -345,24 +387,22 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                     auto& req = next_active[0];
                     req->logits = model.forward(*req->session, decode_tokens[0], decode_positions[0]);
                     decode_ok = (req->logits != nullptr);
+                    if (decode_ok) req->processed_tokens.push_back(decode_tokens[0]);
                 } else {
                     std::vector<Qwen35Model::Session*> sessions;
                     sessions.reserve(next_active.size());
                     for (auto& req : next_active) sessions.push_back(req->session.get());
                     decode_ok = model.forward_batch(sessions.data(), decode_tokens.data(), decode_positions.data(), (int)next_active.size());
                     if (decode_ok) {
-                        for (auto& req : next_active) req->logits = req->session->logits;
-                    } else {
-                        fprintf(stderr, "Batched decode failed, falling back to sequential\n");
                         for (size_t i = 0; i < next_active.size(); i++) {
-                            auto& req = next_active[i];
-                            req->logits = model.forward(*req->session, decode_tokens[i], decode_positions[i]);
-                            if (!req->logits) {
-                                finish_request(tokenizer, *req, "generation failed");
-                                std::lock_guard<std::mutex> done_lock(mu);
-                                available_sessions.push_back(std::move(req->session));
-                            }
+                            next_active[i]->logits = next_active[i]->session->logits;
+                            next_active[i]->processed_tokens.push_back(decode_tokens[i]);
                         }
+                    } else {
+                        // A failed batch may have modified some recurrent states;
+                        // sequential retry on those states would double-apply tokens.
+                        fprintf(stderr, "Batched decode failed; invalidating affected sessions\n");
+                        for (auto& req : next_active) req->logits = nullptr;
                     }
                 }
 
@@ -370,8 +410,9 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
                 for (auto& req : next_active) {
                     if (!req->session) continue;
                     if (!req->logits) {
+                        invalidate_session(*req);
                         finish_request(tokenizer, *req, "generation failed");
-                        available_sessions.push_back(std::move(req->session));
+                        release_session(*req);
                         continue;
                     }
                     active.push_back(std::move(req));
@@ -408,7 +449,10 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
             cv.notify_all();
             break;
         }
-        if (in.is_discarded() || !in.contains("prompt") || !in["prompt"].is_string()) {
+        bool has_prompt = !in.is_discarded() && in.contains("prompt") && in["prompt"].is_string();
+        bool has_formatted = !in.is_discarded() && in.contains("formatted_prompt") &&
+            in["formatted_prompt"].is_string();
+        if (has_prompt == has_formatted) {
             write_json_line(client_fd, {{"ok", false}, {"error", "invalid request"}});
             close(client_fd);
             continue;
@@ -418,8 +462,11 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer, const Args& args)
         req->client_fd = client_fd;
         req->id = in.value("id", 0);
         req->prompt = in.value("prompt", std::string());
+        req->use_formatted_prompt = has_formatted;
+        if (has_formatted) req->formatted_prompt = in["formatted_prompt"].get<std::string>();
         req->max_tokens = in.value("max_tokens", args.max_tokens);
         req->enable_thinking = in.value("enable_thinking", args.enable_thinking);
+        req->return_token_ids = in.value("return_token_ids", false);
         req->sampling.temperature = in.value("temp", args.temperature);
         req->sampling.repetition_penalty = in.value("repeat_penalty", args.repetition_penalty);
         req->sampling.presence_penalty = in.value("presence_penalty", args.presence_penalty);
