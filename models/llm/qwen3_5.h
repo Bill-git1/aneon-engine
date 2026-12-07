@@ -167,6 +167,7 @@ public:
     bool restore_state(Session& session, const StateSnapshot& snapshot) const;
     void reset() override;
     int vocab_size() const override { return vocab_size_; }
+    int context_capacity() const { return kv_cache_capacity_; }
 
 private:
     // Config
@@ -194,7 +195,7 @@ private:
     bool attn_output_gate_ = true;
     bool tie_word_embeddings_ = true;
 
-    static constexpr int MAX_SEQ_LEN = 8192;
+    static constexpr int MAX_SEQ_LEN = 32768;
     int kv_cache_capacity_ = 2048;
     static constexpr int LM_HEAD_ANE_CHUNK_MAX = 65536;
 
