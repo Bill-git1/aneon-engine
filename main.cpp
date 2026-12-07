@@ -303,7 +303,11 @@ static void finish_request(Tokenizer& tokenizer, ServeRequest& req,
                                         {"completion_tokens", req.sampled_token_count},
                                         {"total_tokens", req.prompt_token_count + req.sampled_token_count}};
                 nlohmann::json cache = {{"reused_prompt_tokens", req.reused_prompt_tokens},
-                                        {"prefill_tokens", req.prefill_tokens}};
+                                        {"prefill_tokens", req.prefill_tokens},
+                                        {"hit", req.reused_prompt_tokens > 0},
+                                        {"hit_ratio", req.prompt_token_count > 0
+                                            ? (double)req.reused_prompt_tokens /
+                                              req.prompt_token_count : 0.0}};
                 if (req.stream) {
                     if (req.sse_started) {
                         if (parsed.calls.empty()) flush_stream_text(req, true);
@@ -560,6 +564,9 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
     std::vector<std::unique_ptr<ServeRequest>> active;
     std::vector<ServeSessionSlot> available_sessions;
     std::atomic<uint64_t> cache_evictions{0};
+    std::atomic<uint64_t> cancellations{0};
+    std::atomic<uint64_t> cache_hits{0};
+    std::atomic<uint64_t> cache_misses{0};
     for (int i = 0; i < args.sessions; i++) {
         auto session = model.create_session();
         if (!session) {
@@ -599,6 +606,8 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
     std::thread scheduler([&] {
         auto release_session = [&](ServeRequest& req) {
             if (req.http) {
+                if (req.cancelled)
+                    cancellations.fetch_add(1, std::memory_order_relaxed);
                 if (req.disable_cache) {
                     model.reset_session(*req.session);
                     req.processed_tokens.clear();
@@ -689,7 +698,11 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
                     if (req->http && (req->prompt_token_count == 0 ||
                         (int64_t)req->prompt_token_count + req->max_tokens >
                             model.context_capacity())) {
-                        finish_request(tokenizer, *req, "request exceeds configured context capacity", 422);
+                        std::string message = "context limit: prompt " +
+                            std::to_string(req->prompt_token_count) + " + max_tokens " +
+                            std::to_string(req->max_tokens) + " > capacity " +
+                            std::to_string(model.context_capacity());
+                        finish_request(tokenizer, *req, message.c_str(), 422);
                         std::lock_guard<std::mutex> done_lock(mu);
                         release_session(*req);
                         continue;
@@ -798,6 +811,10 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
                     req->prompt_tps = req->prefill_tokens == 0
                         ? 0.0
                         : req->prefill_tokens / (req->prefill_ms / 1000.0);
+                    if (req->http) {
+                        (req->reused_prompt_tokens > 0 ? cache_hits : cache_misses)
+                            .fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
 
                 if (req->http && peer_disconnected(req->client_fd)) {
@@ -932,10 +949,21 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
             size_t query = http.path.find('?');
             if (query != std::string::npos) http.path.resize(query);
             if (http.method == "GET" && http.path == "/health") {
+                size_t queued_requests = 0;
+                bool session_busy = false;
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    queued_requests = pending.size();
+                    session_busy = available_sessions.empty();
+                }
                 write_http_json(client_fd, 200,
                     {{"status", "ok"}, {"model", "qwen3.5-4b-ane"},
                      {"context_capacity", model.context_capacity()}, {"sessions", 1},
-                     {"cache_evictions", cache_evictions.load()}});
+                     {"queued_requests", queued_requests}, {"session_busy", session_busy},
+                     {"cache_evictions", cache_evictions.load()},
+                     {"cancellations", cancellations.load()},
+                     {"cache_hits", cache_hits.load()},
+                     {"cache_misses", cache_misses.load()}});
                 close(client_fd);
                 continue;
             }
