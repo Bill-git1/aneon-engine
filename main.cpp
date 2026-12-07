@@ -600,7 +600,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
         return 1;
     }
 
-    fprintf(stderr, "ane.cpp %s listening on 127.0.0.1:%d with %d sessions\n",
+    fprintf(stderr, "ANEon Engine %s listening on 127.0.0.1:%d with %d sessions\n",
             http_mode ? "http" : "serve", args.port, args.sessions);
 
     std::thread scheduler([&] {
@@ -971,7 +971,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
                 write_http_json(client_fd, 200,
                     {{"object", "list"}, {"data", nlohmann::json::array({
                         {{"id", "qwen3.5-4b-ane"}, {"object", "model"},
-                         {"created", 0}, {"owned_by", "ane.cpp"},
+                         {"created", 0}, {"owned_by", "ANEon Engine"},
                          {"context_window", model.context_capacity()}}
                     })}});
                 close(client_fd);
@@ -1275,7 +1275,7 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
-    LOG("=== ane.cpp: Apple Neural Engine LLM Inference ===\n");
+    LOG("=== ANEon Engine: Apple Neural Engine LLM Inference ===\n");
     LOG("Model: %s\n", args.model_dir);
     if (args.draft_model_dir) LOG("Draft model: %s\n", args.draft_model_dir);
     LOG("Mode: %s\n", is_chat ? "chat" : (is_http ? "http" : (is_serve ? "serve" : "generate")));

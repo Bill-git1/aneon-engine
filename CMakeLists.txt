@@ -16,12 +16,14 @@ include(FetchContent)
 FetchContent_Declare(
     json
     URL https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz
+    URL_HASH SHA256=d6c65aca6b1ed68e7a182f4757257b107ae403032760ed6ef121c9d55e81757d
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 FetchContent_Declare(
     tokenizers_cpp
     GIT_REPOSITORY https://github.com/mlc-ai/tokenizers-cpp.git
-    GIT_TAG        main
+    GIT_TAG        c586c52f93f7b060753bd2388eb96a105cb7374d
     GIT_SHALLOW    TRUE
 )
 
@@ -72,6 +74,11 @@ add_executable(ane_cpp
 )
 
 set_target_properties(ane_cpp PROPERTIES OUTPUT_NAME "ane.cpp")
+add_custom_command(TARGET ane_cpp POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E rm -f "$<TARGET_FILE_DIR:ane_cpp>/aneon"
+    COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:ane_cpp>" "$<TARGET_FILE_DIR:ane_cpp>/aneon"
+    COMMENT "Create ANEon Engine CLI alias"
+)
 
 # Link frameworks and ObjC runtime
 target_link_libraries(ane_cpp PRIVATE

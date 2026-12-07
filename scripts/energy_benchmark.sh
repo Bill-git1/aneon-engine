@@ -25,10 +25,10 @@ MAX_TOKENS=200
 PROMPT="Explain the theory of general relativity and its implications for our understanding of spacetime, gravity, and the universe."
 SAMPLE_RATE_MS=200  # powermetrics sample interval
 COOLDOWN_SECS=10    # cooldown between runs
-OUTPUT_DIR="/tmp/energy_benchmark_$(date +%Y%m%d_%H%M%S)"
+OUTPUT_DIR="${ANE_LM_DIR}/../benchmarks/energy_benchmark_$(date +%Y%m%d_%H%M%S)"
 
-LLAMA_SIMPLE="${LLAMA_SIMPLE:-/Users/pradeep/personal/llama.cpp/build/bin/llama-simple}"
-LLAMA_BENCH="${LLAMA_BENCH:-/Users/pradeep/personal/llama.cpp/build/bin/llama-bench}"
+LLAMA_SIMPLE="${LLAMA_SIMPLE:-$(command -v llama-simple || true)}"
+LLAMA_BENCH="${LLAMA_BENCH:-$(command -v llama-bench || true)}"
 GGUF_MODEL=""  # set via --gguf or auto-detected as FP16 GGUF beside safetensors
 
 # ── Parse args ─────────────────────────────────────────────────────────
