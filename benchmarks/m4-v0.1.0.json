@@ -69,6 +69,31 @@
       "clean_server_exit": true,
       "private_raw_id": "aneon-live-openclaw-20261207-081730"
     },
+    "openclaw_live_gateway_6k_simple_two_turn": {
+      "first_answer": "PING",
+      "second_answer": "PONG",
+      "second_turn_seconds": 143.61,
+      "minimum_reclaimable_headroom_gb": 2.24,
+      "swap_growth_mb": 3384.0,
+      "median_steady_swapout_mb_per_second": 0,
+      "median_desktop_probe_ms": 2.21,
+      "peak_ane_utilization_percent": 94.58,
+      "clean_exit": true,
+      "private_raw_id": "aneon-live-multiturn-20261207-165236"
+    },
+    "openclaw_live_gateway_6k_tool_followup_300s": {
+      "first_turn_correct": true,
+      "second_tool_turn_completed": false,
+      "second_turn_status": "timeout",
+      "client_deadline_seconds": 300,
+      "minimum_reclaimable_headroom_gb": 2.72,
+      "swap_growth_mb": 4033.87,
+      "median_steady_swapout_mb_per_second": 0,
+      "median_desktop_probe_ms": 2.29,
+      "peak_ane_utilization_percent": 96.62,
+      "server_exited_cleanly": true,
+      "private_raw_id": "aneon-live-openclaw-20261207-165829"
+    },
     "openclaw_live_autostart_6k": {
       "started_without_server_running": true,
       "answer_correct": true,

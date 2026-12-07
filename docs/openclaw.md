@@ -44,11 +44,14 @@ and caches stay on the configured external volume.
 
 ## Use the optional agent
 
-For a local CLI turn without channel delivery:
+For a Gateway CLI turn without channel delivery:
 
 ~~~sh
-openclaw agent --local --agent aneon-local --message "Reply with PING."
+openclaw agent --agent aneon-local --message "Reply with PING."
 ~~~
+
+The installed Gateway owns active agent state. `--local` is for exclusive
+offline operation and is refused while that Gateway is running.
 
 Choose ANEon Engine from the OpenClaw agent picker for interactive use. Choose your existing main, Ornith or remote agent to switch back. Existing agent identifiers vary by installation; check openclaw agents list. For the tested installation they are main and local, with ANEon added as aneon-local.
 
@@ -59,7 +62,16 @@ ANEON_MODEL_DIR="$ANEON_ROOT/models/Qwen3.5-4B" ANEON_DATA_DIR="$ANEON_ROOT/cach
   "$ANEON_ROOT/aneon-engine/scripts/run_aneon.sh"
 ~~~
 
-Check http://127.0.0.1:8088/health or run curl --fail http://127.0.0.1:8088/health. To stop a manually launched service, send POST /shutdown. See the [API guide](api.md).
+Check the service with `curl --fail http://127.0.0.1:8088/health`. To stop a
+manually launched service after its active request finishes, send the required
+empty POST body:
+
+~~~sh
+curl --fail -X POST -d '' http://127.0.0.1:8088/shutdown
+~~~
+
+An OpenClaw-started service also stops after the configured 15-minute idle
+period. The next ANEon request starts it again. See the [API guide](api.md).
 
 ## Memory and compaction
 
@@ -71,10 +83,13 @@ shut down cleanly. The monitored run had 3.52 GB minimum headroom, zero median
 steady swap-out and 2.12 ms median desktop probe time. A two-turn Gateway run
 answered its first turn but compacted before the second and exceeded a
 200-second client deadline; its compaction summary was truncated by the small
-foreground budget. Keep short sessions or start a fresh ANEon conversation
-for longer tool tasks until this path is improved. The isolated two-turn result
-should not be taken as proof that every installed Gateway configuration can
-complete the same history.
+foreground budget. A separate simple two-turn Gateway conversation did finish
+correctly, but its second `PONG` turn took 143.61 seconds and minimum headroom
+was 2.24 GB. A repeat of the file-tool follow-up with a 300-second turn
+deadline also timed out after a correct first turn. For tool tasks, start a
+fresh ANEon conversation until this compaction path is improved. The isolated
+two-turn result should not be taken as proof that every installed Gateway
+configuration can complete the same history.
 
 OpenClaw's `localService` also started ANEon from a stopped state and answered a
 fresh `PING` turn. The monitored 108.32-second run had a transient 2.08 GB

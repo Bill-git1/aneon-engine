@@ -643,7 +643,7 @@ ancestry at `b87bf57356c26025853a60cddfe4b58784ee4fda`. The 54
 unpublished local commits were rewritten to remove external-volume paths and
 use the GitHub no-reply identity for local authorship. Upstream authorship is
 unchanged. The Phase 2, 3 and 4 milestone tags were retained against the
-rewritten local commits. The release-branch/tag audit covered 250 reachable
+rewritten local commits. The release-branch/tag audit covered all reachable
 blobs: no credential markers, local machine paths or private IP addresses
 were found, and no blob exceeded 2 MB. Model weights and local benchmark logs
 remain outside the repository. A private pre-rewrite Git bundle is retained
@@ -687,3 +687,23 @@ occurred around model readiness; minimum headroom from 70–110 seconds was
 3.36 GB.
 Swap grew 5.39 GB with short paging bursts but no sustained heavy paging.
 Evidence: `../benchmarks/aneon-live-autostart-20261207-164631.json`.
+
+A second installed-Gateway test used a simple `PING` then `PONG` conversation
+with one resident session. Both turns returned the expected text. The second
+turn took 143.61 seconds, with 2.24 GB minimum headroom, 3.38 GB swap
+growth, zero median steady swap-out, 94.58% peak ANE activity, a 2.21 ms
+median desktop probe and clean server exit. The server reported three cache
+hits and four misses by the end. Raw evidence:
+`../benchmarks/aneon-live-multiturn-20261207-165236.json`. This establishes
+basic live conversation continuity but shows costly compaction and lower
+memory headroom than a fresh tool turn.
+
+The `PING` then `read` Gateway follow-up was repeated with a 300-second
+per-turn deadline. `PING` passed, but the tool follow-up again returned
+`timeout` after repeated ANE cache accesses. The 424.52-second monitored run
+had 2.72 GB minimum headroom, 4.03 GB swap growth, zero median steady
+swap-out, 96.62% peak ANE activity, a 2.29 ms median desktop probe and clean
+server exit. No second-turn answer was recorded. Evidence:
+`../benchmarks/aneon-live-openclaw-20261207-165829.json`. The live service
+remains useful for fresh tool turns and basic conversations, while multi-turn
+tool workflows remain an open compatibility issue.
