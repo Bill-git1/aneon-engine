@@ -1,183 +1,113 @@
-# ane.cpp
+# ANEon Engine
 
-LLM inference on Apple Neural Engine (ANE) using private `AppleNeuralEngine.framework` APIs. This project was originally forked from [johnmai-dev/ANE-LM](https://github.com/johnmai-dev/ANE-LM).
+ANEon Engine runs supported language models through Apple's Neural Engine with a native macOS process. The current verified path is text generation with the original Qwen3.5-4B checkpoint on an M4 MacBook Air. It keeps one model resident and exposes a localhost OpenAI-compatible chat API.
 
-ane.cpp focuses on running dense Qwen-family models directly on ANE, then improving throughput through measurement-driven changes to kernel structure, dispatch count, and batching.
+ANE inference can leave the GPU available for the desktop and other apps. ANEon Engine uses private Apple Neural Engine APIs, so a macOS update can change compatibility. Tokenization, embeddings, norms, attention, recurrent state, sampling and other operations also use the CPU. There is no Metal inference fallback in the verified build.
 
-## Companion field guide
+Unlike MLX and typical Ollama configurations, this backend compiles model projections for the ANE and executes them through IOSurface-backed kernels. It is designed for low GPU interference and sustained local serving. It is not a general replacement for those runtimes: architecture support is narrow, startup takes about 40 seconds on the tested M4, and long-context correctness remains under investigation.
 
-This repo has a companion research repo:
+## Verified release scope
 
-- 📚 **Field guide:** [apple-neural-engine-field-guide](https://github.com/skyfallsin/apple-neural-engine-field-guide)
-- 🧪 **Experiment log:** [results.tsv](https://github.com/skyfallsin/apple-neural-engine-field-guide/blob/main/results.tsv)
-- 🔬 **Test programs:** [tests/README.md](https://github.com/skyfallsin/apple-neural-engine-field-guide/blob/main/tests/README.md)
-- ♻️ **Autoresearch workflow:** [program.md](https://github.com/skyfallsin/apple-neural-engine-field-guide/blob/main/program.md)
+| Item | v0.1.0 status |
+| --- | --- |
+| Hardware and OS | MacBook Air M4, 16 GB unified memory, macOS 27.2.1 tested |
+| Model | Original Qwen/Qwen3.5-4B safetensors, text only |
+| Backend | Direct ANE kernels plus CPU assistance; no Metal linkage |
+| Serving | One resident session; localhost HTTP, SSE, cancellation and FIFO queue |
+| State reuse | Exact-token-prefix matching; attention KV and DeltaNet state checkpoints |
+| Context | 8K retrieval validated in Phase 3; 12K passed two limited probes; 16K–32K unvalidated |
+| OpenClaw | Optional 6K agent tested with conversation and a real read tool call |
 
-The field guide documents the reverse-engineering work behind the runtime and follows a [karpathy/autoresearch](https://github.com/karpathy/autoresearch)-style loop: write a focused probe, measure it, keep or discard it, then port the findings that hold up into ane.cpp.
+Other Apple Silicon machines, Qwen model sizes, MLX checkpoints, INT4 and MoE models are not validated by this release. The upstream repository contains additional Qwen code and benchmarks; the table above describes ANEon Engine's tested deployment.
 
-## Current status
+## Quick start
 
-Current measurements on the M3 Max test machine:
+Place the checkout, model, build and cache on an external APFS volume. Replace the example volume path with your own.
 
-| Model | Mode | Prompt throughput | Generate throughput |
-|---|---|---:|---:|
-| **Qwen3.5-4B** | fp16 | **18.93 tok/s** | **9.21 tok/s** |
-| **Qwen3.5-4B** | int8 | **30.08 tok/s** | **11.66 tok/s** |
-| **Qwen3.5-9B** | fp16 | **6.49 tok/s** | **4.27 tok/s** |
-| **Qwen3.5-9B** | int8 | **7.39 tok/s** | **7.01 tok/s** |
+~~~sh
+export ANEON_ROOT=/Volumes/EXTERNAL/AI
+mkdir -p "$ANEON_ROOT/cache/ane" "$ANEON_ROOT/cache/tmp" "$ANEON_ROOT/models"
+git clone https://github.com/Bill-git1/aneon-engine.git "$ANEON_ROOT/aneon-engine"
+cd "$ANEON_ROOT/aneon-engine"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DFETCHCONTENT_BASE_DIR="$ANEON_ROOT/cache/cmake"
+cmake --build build --parallel 4 --target ane_cpp http_protocol_test
+./build/http_protocol_test
+./build/aneon --help
+~~~
 
-Single-user numbers are warmed 5-run medians at 500 generated tokens with Qwen thinking defaults (`--enable-thinking`, `top_p=0.95`, `top_k=20`, `presence_penalty=1.5`, `repeat_penalty=1.0`, `temp=1.0`).
+The build needs Xcode Command Line Tools, CMake 3.20 or newer, Git, a C++17 compiler and Rust/Cargo for the tokenizer dependency. Use an arm64 shell. The dependency fetch is pinned in CMake. The original ane.cpp executable remains available beside aneon.
 
-Shared-process serve mode (8 requests, 100 tokens/request, 3 repeats, `--sessions 4`) — aggregate generation throughput:
+Download the original checkpoint to the same external volume. A separate Hugging Face cache avoids internal-SSD growth.
 
-| Model | Mode | c1 | c2 | c4 |
-|---|---|---:|---:|---:|
-| Qwen3.5-4B | fp16 | 8.62 | 12.59 | 20.75 |
-| Qwen3.5-4B | int8 | 10.53 | 15.95 | 28.62 |
-| Qwen3.5-9B | fp16 | 3.62 | 4.44 | 4.89 |
-| Qwen3.5-9B | int8 | 5.76 | 5.81 | 6.57 |
+~~~sh
+export HF_HOME="$ANEON_ROOT/cache/huggingface"
+hf download Qwen/Qwen3.5-4B --local-dir "$ANEON_ROOT/models/Qwen3.5-4B" --cache-dir "$HF_HOME"
+~~~
 
-These numbers come from the companion field guide's current measurements and should be treated as hardware- and setup-specific rather than general benchmarks.
+A single generation:
 
-Single-stream tok/s on current M3 Max hardware is still modest. The reason this path is interesting is not just foreground chat speed: if ANE inference can handle useful work at low energy cost, and if one warm process can absorb multiple low-rate requests concurrently, it becomes a plausible building block for background or always-on workloads. That is why this repo tracks both shared-process concurrency and relative energy use, not just peak tok/s.
+~~~sh
+cd "$ANEON_ROOT/aneon-engine"
+ANE_INT8=1 ANE_PREFILL_BATCH=16 ANE_KV_CACHE_TOKENS=6144 ANE_CACHE_DIR="$ANEON_ROOT/cache/ane" TMPDIR="$ANEON_ROOT/cache/tmp" \
+  ./build/aneon generate --model "$ANEON_ROOT/models/Qwen3.5-4B" --prompt "Answer in one sentence: What is the capital of France?" --max-tokens 48 --temp 0 --top-k 1 --top-p 1 --presence-penalty 0
+~~~
 
-For relative power / tokens-per-joule measurements, see `scripts/energy_benchmark.sh`.
+The tested resident HTTP launcher sets the cache and session options, checks that the model directory is present, and binds the service to localhost. It defaults to port 8088 and a conservative 6,144-token KV allocation.
 
-## Supported models
+~~~sh
+cd "$ANEON_ROOT/aneon-engine"
+ANEON_MODEL_DIR="$ANEON_ROOT/models/Qwen3.5-4B" ANEON_DATA_DIR="$ANEON_ROOT/cache" ./scripts/run_aneon.sh
+~~~
 
-- **Qwen3** (dense) — tested up to 4B parameters
-- **Qwen3.5** (dense, text-only) — including the hybrid DeltaNet + full-attention variants
+In another terminal:
 
-## Build
+~~~sh
+curl --fail http://127.0.0.1:8088/health
+curl --fail http://127.0.0.1:8088/v1/models
+curl --fail http://127.0.0.1:8088/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3.5-4b-ane","messages":[{"role":"user","content":"Reply with PING."}],"max_tokens":16,"temperature":0}'
+~~~
 
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-```
+Stop the service gracefully:
 
-## Usage
+~~~sh
+curl --fail -X POST http://127.0.0.1:8088/shutdown
+~~~
 
-```bash
-# Single-shot generation
-./build/ane.cpp generate --model /path/to/Qwen3-4B --prompt "Hello" --max-tokens 100
+The API supports streaming with stream: true, usage reporting, stop sequences, Qwen-template structured tool calls, context enforcement and cancellation on disconnect. See [API reference](docs/api.md). The server reports cache reuse and queue/cancellation counters, but is a single-session local service rather than a multi-user production gateway.
 
-# Interactive chat
-./build/ane.cpp chat --model /path/to/Qwen3-4B
+## Benchmarks on the tested M4
 
-# Pre-convert weights (BF16 -> FP16, speeds up subsequent loads)
-./build/ane.cpp convert --model /path/to/Qwen3-4B
-```
+These are separate runs with different prompts and monitoring windows; do not combine their utilisation figures into one workload.
 
-Download one of the supported safetensors model directories from HuggingFace and pass that directory to `--model`.
+| Workload | Result |
+| --- | --- |
+| 980-second resident run, eleven 1,024-token responses | 11.56–11.93 generated tokens/s; 99.87% steady ANE activity; minimum 3.04 GB reclaimable headroom; zero steady swap-out |
+| 8K two-turn cache comparison | 7,985 prompt tokens reused; cached prefill 2.16 s versus 139.45 s fresh; identical output token IDs; minimum 3.36 GB headroom |
+| 4K-capacity HTTP integration | All 25 monitored API checks passed; 4.11% median steady GPU activity; minimum 3.36 GB headroom; clean exit |
+| Optional 6K OpenClaw agent, two turns and read tool | Correct answer and tool execution; minimum 3.68 GB headroom; 1.87 GB swap growth; conversation compacted before the second turn |
 
-If you do not already have the Hugging Face CLI installed:
+Swap growth can occur during loading and use. The monitored runs reported responsive process-launch probes; the intended operating target is roughly 3 GB reclaimable headroom. Wider context and fuller OpenClaw tool sets can use substantially more memory. See [benchmark methods and raw evidence](docs/benchmarks.md).
 
-```bash
-python3 -m pip install "huggingface_hub[cli]"
-```
+## Weights and execution precision
 
-If you want faster downloads, Hugging Face also supports transfer acceleration via `hf_transfer`:
+The downloaded checkpoint is BF16 safetensors. With ANE_INT8=1, the runtime quantizes supported projection weights to per-row INT8 constants for compilation and reconstructs FP16 tensors inside the ANE graph for convolution. This reduces stored constant size; it does not mean every operation runs in INT8 or that runtime memory equals the on-disk weight size. CPU tensors and float state remain resident where required. The model directory and compiled artifacts can each consume multiple gigabytes.
 
-```bash
-HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download Qwen/Qwen3-4B --local-dir Qwen3-4B
-HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download Qwen/Qwen3.5-4B --local-dir Qwen3.5-4B
-HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download Qwen/Qwen3.5-9B --local-dir Qwen3.5-9B
-```
+## Documentation
 
-These commands create local model directories such as `./Qwen3-4B`, which can then be used directly with `--model ./Qwen3-4B`.
+- [Installation and clean build](docs/installation.md)
+- [Model support and context limits](docs/model-support.md)
+- [Architecture and memory](docs/architecture.md)
+- [HTTP API](docs/api.md)
+- [OpenClaw integration](docs/openclaw.md)
+- [Optional macOS managed service](docs/service.md)
+- [Benchmarks](docs/benchmarks.md)
+- [Troubleshooting](docs/troubleshooting.md)
+- [Roadmap](docs/roadmap.md)
+- [Contributing](CONTRIBUTING.md), [security policy](SECURITY.md), [changelog](CHANGELOG.md)
+- [Development evidence](IMPLEMENTATION.md)
 
-### Options
+## Attribution and licence
 
-```text
---model <path>       Path to model directory (required)
---prompt <text>      Input prompt (generate mode, default: "Hello")
---max-tokens N       Max tokens to generate (default: unlimited)
---temp T             Temperature (default: 0.6)
---repeat-penalty P   Repetition penalty (default: 1.2, 1.0=off)
---enable-thinking    Enable thinking/reasoning mode
---no-ane-cache       Disable persistent ANE compile cache
--v, --verbose        Show detailed initialization info
-```
-
-### Experimental environment flags
-
-```bash
-ANE_PREFILL_BATCH=4                # W-lane prefill batching (default 4, max 32)
-ANE_USE_DIRECT_EVAL=1              # experimental direct eval; daemon path is default on macOS 27.2.1
-ANE_INT8=1                         # quantize BF16 weights for ANE at compile time
-ANE_CACHE_DIR=/external/cache      # persistent compile markers outside the home directory
-ANE_SPECULATIVE_DECODE=1           # experimental speculative decode for Qwen3
-ANE_SPECULATIVE_BATCH=32           # speculative verify batch size / W-lanes to use (default 32)
-ANE_SPECULATIVE_DRAFT_LAYERS=2     # truncated self-draft depth (default 2)
-ANE_SPECULATIVE_STATS=1            # print speculative accept/attempt stats at the end of generation
-```
-
-Speculative decode is still experimental. In the measured Qwen3 draft-model paths so far, it has remained slower than the baseline decode path.
-
-## How it works
-
-ane.cpp compiles each weight matrix into an ANE convolution kernel with weights baked in at compile time. For a single token, the runtime alternates between ANE kernels and CPU-side operations:
-
-1. **Embedding lookup** (CPU)
-2. **Per layer**
-   - RMSNorm (CPU)
-   - Fused QKV projection (ANE)
-   - QK norm + RoPE (CPU)
-   - Attention + KV cache update (CPU)
-   - O projection + residual add (ANE)
-   - RMSNorm (CPU)
-   - SwiGLU FFN + residual add (ANE)
-3. **Final norm** (CPU)
-4. **LM head** (ANE)
-
-The current performance comes from a few main changes relative to the original codebase:
-
-- **chunked FFN support**, which made larger models feasible on ANE
-- **fused kernels** such as `oproj_add` and `ffn_resadd`
-- **larger LM-head chunks** where they improved throughput
-- **W-lane batching**, which improved prompt throughput and shared-process serving throughput
-
-Persistent compile cache stores compiled ANE programs on disk, so first-run compilation cost only needs to be paid once per kernel variant.
-
-## Performance notes
-
-The current bottleneck appears to be a combination of:
-
-- repeated weight streaming from unified memory
-- per-dispatch fixed overhead
-- lower effective bandwidth on smaller kernels than on the largest FFN / LM-head kernels
-
-The companion field guide includes a dispatch scaling benchmark suggesting an eval-only fit of approximately:
-
-```text
-latency ≈ 119µs + bytes / 78 GB/s
-```
-
-That model has been more useful than treating the remaining overhead as a single opaque dispatch cost.
-
-The practical implication is that future gains may matter most in aggregate-throughput and background-work settings. If newer ANE generations improve bandwidth, compiler behavior, or multi-program runtime limits, the same batching structure that already helps at 2–4 concurrent requests on M3 Max could become more useful than the current single-stream tok/s alone suggests.
-
-## ANE findings that shape the runtime
-
-A few constraints from the field guide have directly shaped ane.cpp:
-
-- runtime IOSurfaces needed `W >= 32` on the tested working paths
-- `tile` was unsafe in the tested runtime path and was avoided
-- const-weight conv behaved reliably, while runtime-weight conv did not produce a usable path on the tested M3 Max setup
-- fp16 RMSNorm on ANE showed an error floor that was too large for the norm-containing mega-kernels we wanted
-- W-lane batching produced useful throughput improvements and became part of the prefill and serve paths
-
-Full details and reproductions live in the companion field guide:
-
-- [apple-neural-engine-field-guide](https://github.com/skyfallsin/apple-neural-engine-field-guide)
-
-## Requirements
-
-- macOS 13.0+
-- Apple Silicon (M1/M2/M3/M4/M5)
-
-## Acknowledgments
-
-- [johnmai-dev/ANE-LM](https://github.com/johnmai-dev/ANE-LM) — original project: ANE runtime, Qwen3/3.5 inference, safetensors loader, tokenizer, chat template engine
-- [maderix/ANE](https://github.com/maderix/ANE) — training neural networks on Apple Neural Engine via reverse-engineered private APIs
-- [llama.cpp](https://github.com/ggml-org/llama.cpp) — LLM inference in C/C++
+ANEon Engine is a fork of [skyfallsin/ane.cpp](https://github.com/skyfallsin/ane.cpp), itself derived from [johnmai-dev/ANE-LM](https://github.com/johnmai-dev/ANE-LM). Upstream authorship and the MIT licence are retained. The build fetches nlohmann/json (MIT) and tokenizers-cpp (Apache-2.0, including its own dependencies). See [licence notes](docs/installation.md#third-party-licences). Model weights have their own terms and are downloaded separately; this repository does not distribute them.

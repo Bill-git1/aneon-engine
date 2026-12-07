@@ -1,0 +1,64 @@
+{
+  "release": "v0.1.0",
+  "hardware": "MacBook Air M4, 16 GB unified memory",
+  "os": "macOS 27.2.1",
+  "model": "Qwen/Qwen3.5-4B original BF16 safetensors",
+  "backend": "native ANE with CPU assistance; no Metal linkage",
+  "workloads": {
+    "sustained_1024x11": {
+      "active_seconds": 980.33,
+      "generation_tokens_per_second_range": [
+        11.56,
+        11.93
+      ],
+      "steady_ane_utilization_percent": 99.87,
+      "steady_gpu_activity_percent": 13.55,
+      "minimum_reclaimable_headroom_gb": 3.04,
+      "steady_swapout_mb_per_second": 0,
+      "clean_exit": true,
+      "private_raw_id": "qwen35-4b-20261206-152803"
+    },
+    "chat_prefix_8k": {
+      "reused_prompt_tokens": 7985,
+      "cached_prefill_seconds": 2.16,
+      "fresh_prefill_seconds": 139.45,
+      "generated_token_ids_equal": true,
+      "minimum_reclaimable_headroom_gb": 3.36,
+      "private_raw_id": "qwen35-4b-20261207-054818"
+    },
+    "http_4k": {
+      "api_checks_passed": 26,
+      "api_checks_total": 26,
+      "cold_startup_seconds": 42.97,
+      "median_steady_gpu_activity_percent": 4.11,
+      "minimum_reclaimable_headroom_gb": 3.36,
+      "median_steady_swapout_mb_per_second": 0.0,
+      "clean_exit": true,
+      "private_raw_id": "phase4-http-integration-20261207-065001"
+    },
+    "openclaw_6k": {
+      "agent_turns": 2,
+      "read_tool_executed": true,
+      "minimum_reclaimable_headroom_gb": 3.68,
+      "swap_growth_mb": 1865.19,
+      "median_steady_gpu_activity_percent": 4.07,
+      "median_steady_swapout_mb_per_second": 0.0,
+      "compacted_before_second_turn": true,
+      "clean_exit": true,
+      "private_raw_id": "phase4-openclaw-agent-20261207-071617"
+    },
+    "retrieval": {
+      "about_8k": "three ANE prompts exact; CPU reference comparisons",
+      "about_12k": "two seeded prompts exact, limited evidence",
+      "about_16k": "one of two ANE prompts exact; CPU-only Q8_0 reference matched adjacent-row error",
+      "24k_32k": "not validated"
+    },
+    "managed_service_sigterm": {
+      "model_loaded": true,
+      "clean_exit": true,
+      "load_and_shutdown_seconds": 46.41,
+      "minimum_reclaimable_headroom_gb": 4.64,
+      "private_raw_id": "aneon-sigterm-20261207-080211"
+    }
+  }
+}

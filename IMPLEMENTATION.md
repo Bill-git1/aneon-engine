@@ -1,10 +1,10 @@
-# Native ANE Qwen implementation log
+# ANEon Engine implementation log
 
 Updated: 2026-12-06 (Europe/London)
 
-The requested `/path/to/aneon-project` path is a symlink to the writable
-external-SSD workspace `/path/to/aneon-project`. OpenClaw has not
-been changed.
+Development uses an external APFS workspace for the checkout, model weights,
+build artifacts and caches. The original OpenClaw configuration was left
+unchanged through the isolated Phase 4 tests.
 
 ## Source and dependencies
 
@@ -582,7 +582,7 @@ The generated prompts and manifest are in
 `../benchmarks/phase4-context-prompts/`.
 
 An optional OpenClaw provider and separate agent are prepared in
-`openclaw/ane-local.patch.json5`. An isolated external-SSD OpenClaw config
+`openclaw/aneon-local.patch.json5`. An isolated external-SSD OpenClaw config
 accepted the patch; the active OpenClaw config and default agents remain
 unchanged. OpenClaw 2026.12.3 runs under Homebrew `node@24`; the default
 Homebrew Node 25 executable is currently missing `libsimdjson.33.dylib`.
