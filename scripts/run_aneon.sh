@@ -9,6 +9,14 @@ data_dir=${ANEON_DATA_DIR:-$project_dir/cache}
 port=${ANEON_PORT:-8088}
 context=${ANEON_CONTEXT_TOKENS:-6144}
 
+if [ -n "${ANEON_REQUIRED_VOLUME:-}" ]; then
+  if [ ! -d "$ANEON_REQUIRED_VOLUME" ] ||
+     [ "$(stat -f %d "$ANEON_REQUIRED_VOLUME")" = "$(stat -f %d /)" ]; then
+    echo "ANEon Engine: required external volume is not mounted" >&2
+    exit 2
+  fi
+fi
+
 if [ ! -d "$model_dir" ] || [ ! -f "$model_dir/config.json" ]; then
   echo "ANEon Engine: model directory is unavailable: $model_dir" >&2
   exit 2
@@ -29,5 +37,13 @@ export TMPDIR=$data_dir/tmp
 export HF_HOME=$data_dir/huggingface
 export XDG_CACHE_HOME=$data_dir
 
-exec "$repo_dir/build/aneon" http --model "$model_dir" \
+set -- "$repo_dir/build/aneon" http --model "$model_dir" \
   --sessions 1 --port "$port" --verbose
+if [ "${ANEON_LOG_TO_FILE:-0}" = 1 ]; then
+  umask 077
+  mkdir -p "$data_dir/logs"
+  find "$data_dir/logs" -type f -name 'aneon-*.log' -mtime +14 -delete
+  log_file="$data_dir/logs/aneon-$(date +%Y%m%d-%H%M%S).log"
+  exec "$@" >> "$log_file" 2>&1
+fi
+exec "$@"

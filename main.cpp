@@ -1,4 +1,4 @@
-// main.cpp — ane.cpp: Apple Neural Engine LLM inference tool
+// main.cpp — ANEon Engine: Apple Neural Engine LLM inference tool
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -31,6 +31,16 @@ extern "C" void* objc_autoreleasePoolPush(void);
 extern "C" void  objc_autoreleasePoolPop(void*);
 
 using namespace ane_lm;
+
+static volatile sig_atomic_t g_server_stop = 0;
+static volatile sig_atomic_t g_server_socket = -1;
+
+static void request_server_stop(int) {
+    g_server_stop = 1;
+    int fd = (int)g_server_socket;
+    g_server_socket = -1;
+    if (fd >= 0) close(fd);
+}
 
 static void print_usage(const char* prog) {
     fprintf(stderr, "Usage:\n");
@@ -600,6 +610,14 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
         return 1;
     }
 
+    g_server_stop = 0;
+    g_server_socket = server_fd;
+    struct sigaction stop_action{};
+    stop_action.sa_handler = request_server_stop;
+    sigemptyset(&stop_action.sa_mask);
+    sigaction(SIGTERM, &stop_action, nullptr);
+    sigaction(SIGINT, &stop_action, nullptr);
+
     fprintf(stderr, "ANEon Engine %s listening on 127.0.0.1:%d with %d sessions\n",
             http_mode ? "http" : "serve", args.port, args.sessions);
 
@@ -935,6 +953,7 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
     while (true) {
         int client_fd = accept(server_fd, nullptr, nullptr);
         if (client_fd < 0) {
+            if (g_server_stop) break;
             fprintf(stderr, "accept failed: %s\n", strerror(errno));
             continue;
         }
@@ -1074,7 +1093,14 @@ static int cmd_serve(Qwen35Model& model, Tokenizer& tokenizer,
         cv.notify_all();
     }
 
-    close(server_fd);
+    if (g_server_stop) {
+        std::lock_guard<std::mutex> lock(mu);
+        stopping = true;
+        cv.notify_all();
+    }
+    int fd_to_close = (int)g_server_socket;
+    g_server_socket = -1;
+    if (fd_to_close >= 0) close(fd_to_close);
     scheduler.join();
     return 0;
 }
